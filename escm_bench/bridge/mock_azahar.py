@@ -129,6 +129,7 @@ class MockAzaharServer:
         self.illegal_write_count: int = 0
         self._illegal_writes_sample: deque[WriteRecord] = deque(maxlen=64)
         self._pub_snapshot: dict[str, Any] | None = None
+        self._pub_latched: bool = False
 
         # Simulated guest memory regions
         cro = bytearray(BATTLE_CRO_SIZE)
@@ -264,9 +265,10 @@ class MockAzaharServer:
             return self._read_mailbox_unlocked()
 
     def post_turn_request(self) -> int:
-        """Simulate the ARM hook firing in State 9; clears prior publication snapshot and returns write_seq."""
+        """Simulate the ARM hook firing in State 9; resets per-turn publication latch and returns write_seq."""
         with self._lock:
             self._pub_snapshot = None
+            self._pub_latched = False
             struct.pack_into("<III", self._regions[0].buf, MAILBOX_OFF + 4, 1, 0, BATTLE_AI_PTR)
             return self._write_seq
 
@@ -398,8 +400,9 @@ class MockAzaharServer:
                 off = addr - reg.base
                 reg.buf[off : off + size] = data
                 mb_now = self._read_mailbox_unlocked()
-                # Freeze FIRST atomic publication snapshot per turn (cannot be overwritten by a second transition!)
-                if self._pub_snapshot is None and prev_resp == 0 and mb_now["resp_ready"] == 1:
+                # Freeze FIRST atomic publication snapshot per turn (latch stays set until next post_turn_request!)
+                if not self._pub_latched and prev_resp == 0 and mb_now["resp_ready"] == 1:
+                    self._pub_latched = True
                     self._pub_snapshot = {
                         "mailbox": mb_now,
                         "action": self._read_battle_ai_action_unlocked(),

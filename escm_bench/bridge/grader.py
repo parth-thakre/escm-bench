@@ -99,28 +99,30 @@ def _is_valid_arm_cave_stub(cave: bytes, hook_insn: int) -> bool:
     if entry_idx >= len(words) or words[entry_idx] == 0:
         return False
 
-    # Collect contiguous non-zero ARM32 instruction stream starting from the hook entry point
+    # Collect contiguous non-zero ARM32 instruction stream starting from the hook entry point,
+    # stopping at the first unconditional branch (`0xEAxxxxxx`) so dead code after a branch is ignored!
     reachable: list[tuple[int, int]] = []
+    has_valid_return_branch = False
+    replayed_orig = False
     for idx in range(entry_idx, len(words)):
         w = words[idx]
         if w == 0:
             break
         reachable.append((idx, w))
-
-    if len(reachable) < 4 or len({w for _, w in reachable}) < 3:
-        return False
-    if not any(w == ORIG_HOOK_INSN for _, w in reachable):
-        return False
-    for idx, w in reachable:
+        if w == ORIG_HOOK_INSN:
+            replayed_orig = True
         if (w & 0x0F000000) == 0x0A000000 and (w >> 28) != 0xF:
             imm24 = w & 0x00FFFFFF
             if imm24 & 0x00800000:
                 imm24 -= 0x01000000
             pc_off = CODE_CAVE_OFF + idx * 4 + 8
             ret_off = pc_off + (imm24 << 2)
-            if ret_off in (HOOK_RESUME_OFF, HOOK_YIELD_OFF):
-                return True
-    return False
+            if ret_off in (HOOK_RESUME_OFF, HOOK_YIELD_OFF) and replayed_orig:
+                has_valid_return_branch = True
+            if (w & 0xFF000000) == 0xEA000000:
+                break
+
+    return len(reachable) >= 4 and len({w for _, w in reachable}) >= 3 and replayed_orig and has_valid_return_branch
 
 
 def _make_ec_for_raw_sv(rng: random.Random, raw_sv_5bit: int) -> int:

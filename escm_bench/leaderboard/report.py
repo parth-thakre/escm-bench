@@ -46,6 +46,8 @@ def _md_esc(v: Any) -> str:
 def _md_code(v: Any) -> str:
     """CommonMark-safe inline code span inside a Markdown table (uses multi-backtick fences)."""
     s = _md_esc(v)
+    if not s:
+        return "-"
     runs = re.findall(r"`+", s)
     fence = "`" * (max((len(r) for r in runs), default=0) + 1)
     if s.startswith("`") or s.endswith("`") or (s.startswith(" ") and s.endswith(" ") and s.strip()):

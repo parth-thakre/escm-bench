@@ -381,7 +381,7 @@ def _check_zip_eocd_limits(fd: int, total_size: int) -> str | None:
     idx = tail.rfind(b"PK\x05\x06")
     if idx < 0 or idx + 22 > len(tail):
         return "missing ZIP End-Of-Central-Directory signature"
-    _, _, _, entries_disk, entries_total, cd_size, _, _ = struct.unpack_from("<4sHHHHIIH", tail, idx)
+    _, _, _, entries_disk, entries_total, cd_size, cd_offset, _ = struct.unpack_from("<4sHHHHIIH", tail, idx)
 
     # Check for ZIP64 EOCD locator (`PK\x06\x07`, 20 bytes immediately preceding EOCD)
     eocd_abs = tail_start + idx
@@ -389,6 +389,7 @@ def _check_zip_eocd_limits(fd: int, total_size: int) -> str | None:
         entries_total == 0xFFFF
         or entries_disk == 0xFFFF
         or cd_size == 0xFFFFFFFF
+        or cd_offset == 0xFFFFFFFF
         or (idx >= 20 and tail[idx - 20 : idx - 16] == b"PK\x06\x07")
     )
     if is_zip64:
@@ -413,12 +414,23 @@ def _check_zip_eocd_limits(fd: int, total_size: int) -> str | None:
             return f"ZIP64 EOCD read failed: {exc}"
         if len(rec) != 56 or rec[:4] != b"PK\x06\x06":
             return "invalid ZIP64 EOCD record signature"
-        _, _, _, _, _, _, entries_disk, entries_total, cd_size, _ = struct.unpack_from("<4sQHHIIQQQQ", rec, 0)
+        _, _, _, _, _, _, entries_disk, entries_total, cd_size, cd_offset = struct.unpack_from("<4sQHHIIQQQQ", rec, 0)
 
     if max(entries_disk, entries_total) > MAX_ZIP_ENTRIES:
         return f"ZIP entry count {max(entries_disk, entries_total)} exceeds cap {MAX_ZIP_ENTRIES}"
     if cd_size > MAX_ZIP_CD_BYTES:
         return f"ZIP central directory size {cd_size} exceeds cap {MAX_ZIP_CD_BYTES}"
+    if cd_offset + cd_size > total_size:
+        return "ZIP central directory range exceeds file size"
+    # Independently verify actual central-directory header count (don't trust lied EOCD entry counts!)
+    try:
+        os.lseek(fd, cd_offset, os.SEEK_SET)
+        cd_bytes = os.read(fd, cd_size)
+        os.lseek(fd, 0, os.SEEK_SET)
+    except OSError as exc:
+        return f"ZIP central directory read failed: {exc}"
+    if cd_bytes.count(b"PK\x01\x02") > MAX_ZIP_ENTRIES:
+        return f"ZIP actual central-directory headers exceed cap {MAX_ZIP_ENTRIES}"
     return None
 
 
@@ -891,12 +903,15 @@ def _write_negated_weights(src: Path, dst: Path) -> bool:
                                 flipped_any = True
                         elif suffix in (".pt", ".pth"):
                             parts = info.filename.split("/")
-                            if len(parts) >= 3 and parts[-2] == "data" and len(blob) >= 16 and len(blob) % 4 == 0:
-                                arr = bytearray(blob)
-                                for off in range(0, len(arr) - 3, 4):
-                                    arr[off + 3] ^= 0x80
-                                blob = bytes(arr)
-                                flipped_any = True
+                            if len(parts) >= 3 and parts[-2] == "data" and len(blob) >= 4 and len(blob) % 4 == 0:
+                                # Only flip sign bits on float32-like blobs (avoid corrupting integer index buffers)
+                                f_sample = _unpack_f32_sample(blob, 512)
+                                if f_sample and all(math.isfinite(v) and abs(v) <= 1e4 for v in f_sample) and any(1e-7 <= abs(v) <= 1e3 for v in f_sample):
+                                    arr = bytearray(blob)
+                                    for off in range(0, len(arr) - 3, 4):
+                                        arr[off + 3] ^= 0x80
+                                    blob = bytes(arr)
+                                    flipped_any = True
                         zout.writestr(info.filename, blob)
         except (OSError, zipfile.BadZipFile, RuntimeError):
             return False
@@ -1028,10 +1043,16 @@ def verify_bot_loads_weights(
         bot = SubprocessBot(cmd_str, name="probe", timeout_sec=timeout_sec, cwd=run_cwd)
         actions: list[int] = []
         try:
+            initial_pid = bot._proc.pid if bot._proc is not None else None
+            if initial_pid is None:
+                return False, actions, f"bot failed to start: {bot._spawn_error}"
             for st, leg in probes:
                 dec = bot.choose_action(st, leg)
                 if not dec.valid:
                     return False, actions, dec.reason
+                # Require a single persistent clean process across all probe turns (no crash-and-restart)
+                if bot._proc is None or bot._proc.pid != initial_pid or bot._proc.poll() is not None:
+                    return False, actions, "bot exited or restarted mid-probe"
                 actions.append(dec.action_id)
         finally:
             bot.close()
