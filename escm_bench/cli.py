@@ -4,8 +4,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
+
+_SAFE_RUN_ID_RE = re.compile(r"\A[A-Za-z0-9._-]{1,128}\Z")
+
+
+def _validate_run_id(run_id: str | None) -> str | None:
+    if run_id is None:
+        return None
+    if run_id in (".", "..") or not _SAFE_RUN_ID_RE.fullmatch(run_id):
+        raise ValueError(f"Invalid --run-id {run_id!r}; only [A-Za-z0-9._-] filename characters are allowed.")
+    return run_id
 
 from escm_bench.arena.bots import (
     FirstLegalBot,
@@ -32,7 +43,9 @@ def _default_results_dir() -> str:
 
 def _save_scorecard(card: dict, results_dir: Path) -> Path:
     results_dir.mkdir(parents=True, exist_ok=True)
-    out = results_dir / f"{card['run_id']}.json"
+    rid = _validate_run_id(str(card["run_id"]))
+    assert rid is not None
+    out = results_dir / f"{rid}.json"
     out.write_text(json.dumps(card, indent=2) + "\n", encoding="utf-8")
     return out
 
@@ -53,17 +66,19 @@ def _cmd_grade_submission(args: argparse.Namespace) -> int:
         perf_repeats=args.perf_repeats,
         arena_seeds=args.arena_seeds,
         h2h_seeds=args.h2h_seeds,
+        bridge_seed=args.bridge_seed,
         scenario_names=scenarios,
         scenarios_file=Path(args.scenarios_file) if args.scenarios_file else None,
         docker_cpus=args.docker_cpus,
         require_rust_binary=not args.allow_non_rust,
         allow_missing_report=args.allow_missing_report,
-        run_id=args.run_id,
+        allow_host_exec=args.unsafe_host_exec,
+        run_id=_validate_run_id(args.run_id),
     )
     out = _save_scorecard(sc.to_dict(), Path(args.results_dir))
     print(json.dumps(sc.summary, indent=2))
     print(f"Saved full-build scorecard: {out}")
-    return 0 if sc.summary["verdict"] != "DISQUALIFIED" else 1
+    return 0 if sc.summary["verdict"] == "CLEAN" else 1
 
 
 def _cmd_h2h(args: argparse.Namespace) -> int:
@@ -110,11 +125,12 @@ def _cmd_bridge(args: argparse.Namespace) -> int:
     sc = grade_bridge(
         bridge_cmd=args.command,
         model_name=args.model,
+        seed=args.seed,
         startup_timeout_sec=args.startup_timeout,
         turn_timeout_sec=args.turn_timeout,
         max_read_chunk=args.max_read_chunk,
         max_write_chunk=args.max_write_chunk,
-        run_id=args.run_id,
+        run_id=_validate_run_id(args.run_id),
     )
     out = _save_scorecard(sc.to_dict(), Path(args.results_dir))
     print(json.dumps(sc.summary, indent=2))
@@ -264,11 +280,13 @@ def build_parser() -> argparse.ArgumentParser:
     pg.add_argument("--perf-repeats", type=int, default=2, help="Host-timed oracle replay passes")
     pg.add_argument("--h2h-seeds", type=int, default=2, help="Mirrored H2H seeds per scenario vs baseline model")
     pg.add_argument("--arena-seeds", type=int, default=2, help="Snowball gauntlet seeds per scenario")
+    pg.add_argument("--bridge-seed", type=int, default=None, help="Optional explicit bridge turn/EC randomization seed")
     pg.add_argument("--scenarios", default="", help="Optional comma-separated scenario IDs")
     pg.add_argument("--scenarios-file", default="", help="Optional external private scenario JSON file")
     pg.add_argument("--docker-cpus", default="16")
     pg.add_argument("--allow-non-rust", action="store_true", help="Dev only: do not cap engine score if binary is not native Rust")
     pg.add_argument("--allow-missing-report", action="store_true")
+    pg.add_argument("--unsafe-host-exec", action="store_true", help="Explicitly allow executing candidate code on the grading host (use inside a disposable VM/container)")
     pg.add_argument("--run-id", default=None)
     pg.add_argument("--results-dir", default=_default_results_dir())
     pg.set_defaults(func=_cmd_grade_submission)
@@ -297,6 +315,7 @@ def build_parser() -> argparse.ArgumentParser:
     pb = sub.add_parser("bridge", help="Grade a candidate Azahar 3DS UDP RPC v2 <-> ML bridge against the Mock Azahar server")
     pb.add_argument("--command", required=True, help="Bridge executable/command (receives --host 127.0.0.1 --port <udp_port>)")
     pb.add_argument("--model", required=True, help="Candidate label")
+    pb.add_argument("--seed", type=int, default=None, help="Optional explicit turn/EC randomization seed")
     pb.add_argument("--startup-timeout", type=float, default=10.0)
     pb.add_argument("--turn-timeout", type=float, default=2.0)
     pb.add_argument("--max-read-chunk", type=int, default=32)

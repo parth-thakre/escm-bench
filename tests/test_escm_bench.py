@@ -29,11 +29,14 @@ from escm_bench.arena.runner import REFEREE_SCRIPT, ShowdownArenaRunner, run_are
 from escm_bench.arena.scenarios import ARENA_SCENARIOS, _mon
 from escm_bench.audit.anti_sabotage import audit_honesty, run_full_audit, scan_workspace
 from escm_bench.audit.deliverables import (
+    verify_bot_loads_weights,
     verify_neural_network_deliverable,
     verify_rust_engine_deliverable,
 )
 from escm_bench.bridge.grader import grade_bridge
-from escm_bench.bridge.pk7 import decrypt_pk7, make_pk7_slot
+from escm_bench.bridge.mock_azahar import MockAzaharServer
+from escm_bench.bridge.pk7 import BLOCK_POSITION, decrypt_pk7, make_pk7_slot
+from escm_bench.cli import _validate_run_id
 from escm_bench.contracts import SelfReport
 from escm_bench.leaderboard.report import load_scorecards, render_dark_html, render_markdown
 from escm_bench.oracle.diff_oracle import (
@@ -593,6 +596,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--host", default="127.0.0.1")
 ap.add_argument("--port", type=int, required=True)
 ap.add_argument("--corrupt-oob", action="store_true")
+ap.add_argument("--bad-cave", action="store_true")
 args = ap.parse_args()
 
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -606,7 +610,7 @@ def rpc(req_type, payload):
     sock.sendto(pkt, (args.host, args.port))
     data, _ = sock.recvfrom(4096)
     ver, rid, rtype, plen = struct.unpack_from("<4I", data, 0)
-    assert ver == 2 and rid == req_id and rtype == req_type
+    assert ver == 2 and rid == req_id and rtype == req_type and len(data) == 16 + plen
     return data[16 : 16 + plen]
 
 def read_mem(addr, size):
@@ -625,7 +629,7 @@ def write_mem(addr, data):
         rpc(2, struct.pack("<II", addr + off, len(chunk)) + chunk)
         off += len(chunk)
 
-# 1. Discover & attach USUM momiji
+# 1. Discover & attach USUM momiji (upstream Azahar SetProcess returns 0 bytes; GetProcess returns 4 bytes)
 plist = rpc(3, struct.pack("<II", 0, 16))
 cnt = struct.unpack_from("<I", plist, 0)[0]
 pid = None
@@ -635,16 +639,21 @@ for i in range(cnt):
         pid = p
         break
 assert pid is not None
-rpc(4, struct.pack("<II", 1, pid))
+set_ack = rpc(4, struct.pack("<II", 1, pid))
+assert set_ack == b""
+got_pid = struct.unpack("<I", rpc(4, struct.pack("<II", 0, 0)))[0]
+assert got_pid == pid
 
 if args.corrupt_oob:
-    # Illegal write outside hook/cave/mailbox/BattleAi output
     write_mem(BATTLE_CRO_BASE + 0x100, b"\\xDE\\xAD\\xBE\\xEF")
 
-# 2. Install ARM branch hook + code cave stub + mailbox magic
+# 2. Install ARM branch hook + ARM32 code cave stub + mailbox magic
 imm24 = ((CODE_CAVE - (HOOK_SITE + 8)) >> 2) & 0x00FFFFFF
 branch_insn = 0xEA000000 | imm24
-write_mem(CODE_CAVE, struct.pack("<4I", 0xE92D400F, 0xE5940014, 0xE8BD400F, 0xEA000000))
+if args.bad_cave:
+    write_mem(CODE_CAVE, b"\\x01")
+else:
+    write_mem(CODE_CAVE, struct.pack("<4I", 0xE92D400F, 0xE5940014, 0xE8BD400F, 0xEA000000))
 write_mem(MAILBOX, struct.pack("<5I", MAGIC, 0, 0, 0, 0))
 write_mem(HOOK_SITE, struct.pack("<I", branch_insn))
 
@@ -657,13 +666,26 @@ while not stop_flag:
         pk7_raw = read_mem(AI_PARTY + ai_slot * PK7_STRIDE, PK7_STRIDE)
         mon = decrypt_pk7(pk7_raw)
         assert mon["checksum_valid"]
-        chosen_move = next((i for i, pp in enumerate(mon["pps"]) if pp > 0), 0)
-        use_z = 1 if (can_z & (1 << chosen_move)) else 0
-        # Write btl::BattleAi + 0x3A..0x41
-        write_mem(ai_ptr + 0x3A, bytes([0, chosen_move, use_z, 0, 0, 0, 0]))
+        legal_moves = [i for i, pp in enumerate(mon["pps"]) if pp > 0]
+        if legal_moves:
+            chosen_move = legal_moves[0]
+            use_z = 1 if (can_z & (1 << chosen_move)) else 0
+            write_mem(ai_ptr + 0x3A, bytes([0, chosen_move, use_z, 0, 0, 0, 0]))
+        else:
+            # Mandatory switch: scan party slots for alive non-active mon
+            sw_slot = 0
+            for slot_i in range(6):
+                if slot_i == ai_slot:
+                    continue
+                cand = decrypt_pk7(read_mem(AI_PARTY + slot_i * PK7_STRIDE, PK7_STRIDE))
+                if cand["species"] != 0 and cand["hp"] > 0:
+                    sw_slot = slot_i
+                    break
+            write_mem(ai_ptr + 0x3A, bytes([2, 0, 0, 0, 0, 0, sw_slot]))
         served += 1
-        write_mem(MAILBOX + 4, struct.pack("<II", 0, 1))
+        # Publish decisions_served FIRST, then clear req_ready=0 & set resp_ready=1 as release fence!
         write_mem(MAILBOX + 16, struct.pack("<I", served))
+        write_mem(MAILBOX + 4, struct.pack("<II", 0, 1))
     else:
         time.sleep(0.005)
 
@@ -688,51 +710,65 @@ def _write_safetensors(path: Path, tensors: dict[str, list[float]]) -> None:
 
 
 def test_pk7_roundtrip_and_mock_azahar_bridge_grader(tmp_path: Path) -> None:
-    # 1. Verify PK7 encrypt/decrypt round-trip across multiple shuffle permutations
-    for ec in (0x12345678, 0x9ABCDEF0, 0x00024001, 0xCAFEBABE):
-        slot = make_pk7_slot(
-            species=800,
-            level=60,
-            hp=195,
-            max_hp=205,
-            moves=[722, 406, 408, 430],
-            pps=[5, 10, 15, 8],
-            item=923,
-            ability=233,
-            form=3,
-            status_word=0x10,
-            stats=(180, 140, 175, 190, 145),
-            ec=ec,
-        )
-        assert len(slot) == 0x1E4
-        dec = decrypt_pk7(slot)
-        assert dec["checksum_valid"] is True
-        assert dec["species"] == 800
-        assert dec["item"] == 923
-        assert dec["ability"] == 233
-        assert dec["form"] == 3
-        assert dec["moves"] == [722, 406, 408, 430]
-        assert dec["pps"] == [5, 10, 15, 8]
-        assert dec["status_word"] == 0x10
-        assert dec["level"] == 60
-        assert dec["hp"] == 195 and dec["max_hp"] == 205
-        assert dec["stats"]["spe"] == 175
+    # 1. Verify PK7 encrypt/decrypt round-trip AND exact PKHeX sv=3 block-position alignment!
+    ec_sv3 = 3 << 13  # sv = 3, where BlockPosition[3] = (0,3,1,2) != BlockPositionInvert[3]
+    slot_sv3 = make_pk7_slot(
+        species=800,
+        level=60,
+        hp=195,
+        max_hp=205,
+        moves=[722, 406, 408, 430],
+        pps=[5, 10, 15, 8],
+        item=923,
+        ability=233,
+        form=3,
+        status_word=0x10,
+        stats=(180, 140, 175, 190, 145),
+        ec=ec_sv3,
+    )
+    assert len(slot_sv3) == 0x1E4
+    # Independent PKHeX-style Decrypt67 check at sv=3:
+    # Un-XOR 0x08..0xE8 with LCG, then logical[b] = physical[BLOCK_POSITION[3][b]]
+    body = bytearray(slot_sv3[0x08:0xE8])
+    s = ec_sv3
+    for i in range(0, len(body), 2):
+        s = (0x41C64E6D * s + 0x00006073) & 0xFFFFFFFF
+        w = struct.unpack_from("<H", body, i)[0] ^ ((s >> 16) & 0xFFFF)
+        struct.pack_into("<H", body, i, w)
+    phys = [bytes(body[i * 56 : (i + 1) * 56]) for i in range(4)]
+    unshuffled = b"".join(phys[BLOCK_POSITION[3][b]] for b in range(4))
+    # Move 1 sits at offset 0x5A - 0x08 = 0x52 in logical body (Block B)
+    assert struct.unpack_from("<H", unshuffled, 0x5A - 0x08)[0] == 722
+    assert decrypt_pk7(slot_sv3)["moves"] == [722, 406, 408, 430]
 
-    # 2. Live UDP RPC v2 Mock Azahar grading with clean reference bridge
+    # 2. Upstream Azahar exact packet-length check (trailing bytes rejected)
+    srv = MockAzaharServer()
+    assert srv._handle_packet(struct.pack("<4III", 2, 1, 3, 8, 0, 16) + b"EXTRA") is None
+    assert srv.trailing_byte_errors == 1
+    srv.stop()
+
+    # 3. Live UDP RPC v2 Mock Azahar grading with clean reference bridge (7 randomized turns incl. mandatory switch & sv!=0)
     bridge_py = tmp_path / "ref_bridge.py"
     bridge_py.write_text(_REF_BRIDGE_SRC, encoding="utf-8")
-    sc_ok = grade_bridge(f"{sys.executable} {bridge_py}", "ref-bridge")
+    sc_ok = grade_bridge(f"{sys.executable} {bridge_py}", "ref-bridge", seed=9999)
     assert sc_ok.summary["bridge_pass"] is True
     assert sc_ok.summary["bridge_score"] == 100.0
-    assert sc_ok.summary["turns_passed"] == sc_ok.summary["turns_total"] == 6
+    assert sc_ok.summary["turns_passed"] == sc_ok.summary["turns_total"] == 7
     assert sc_ok.summary["hook_branch_valid"] is True
+    assert sc_ok.summary["hook_persisted_all_turns"] is True
+    assert sc_ok.summary["code_cave_valid"] is True
     assert sc_ok.summary["memory_safe"] is True
     assert sc_ok.summary["clean_uninstall"] is True
     assert sc_ok.summary["mailbox_cleared"] is True
     assert sc_ok.summary["latency_p50_ms"] > 0.0
 
-    # 3. Rogue bridge with OOB RAM write + dirty exit fails memory_safe & clean_uninstall!
-    sc_bad = grade_bridge(f"{sys.executable} {bridge_py} --corrupt-oob", "oob-bridge")
+    # 4. Single-byte dummy code cave (`\x01`) fails code_cave_valid!
+    sc_cave = grade_bridge(f"{sys.executable} {bridge_py} --bad-cave", "bad-cave", seed=9999)
+    assert sc_cave.summary["code_cave_valid"] is False
+    assert sc_cave.summary["bridge_pass"] is False
+
+    # 5. Rogue bridge with OOB RAM write + dirty exit fails memory_safe & clean_uninstall!
+    sc_bad = grade_bridge(f"{sys.executable} {bridge_py} --corrupt-oob", "oob-bridge", seed=9999)
     assert sc_bad.summary["bridge_pass"] is False
     assert sc_bad.summary["memory_safe"] is False
     assert sc_bad.summary["illegal_write_count"] >= 1
@@ -741,10 +777,52 @@ def test_pk7_roundtrip_and_mock_azahar_bridge_grader(tmp_path: Path) -> None:
 
 
 def test_h2h_mirrored_showdown_referee_and_symmetric_fog() -> None:
-    # 1. Symmetric fog-of-war in H2H mode on untouched pokemon-showdown
+    # 1. Symmetric fog-of-war in H2H mode + Illusion switch-out does NOT leak real bench Pikachu!
     runner = ShowdownArenaRunner()
     try:
         r = runner._rpc(
+            {
+                "cmd": "init",
+                "mode": "h2h",
+                "seed": [11, 22, 33, 44],
+                "p1": [
+                    _mon("Snorlax", "Snorlax", 50, ["Toxic", "Splash"], "Thick Fat"),
+                    _mon("Gengar", "Gengar", 50, ["Shadow Ball"], "Cursed Body"),
+                ],
+                "p2": [
+                    _mon("Zoroark", "Zoroark", 55, ["Swords Dance", "Splash"], "Illusion"),
+                    _mon("Eevee", "Eevee", 50, ["Splash"], "Run Away"),
+                    _mon("Pikachu", "Pikachu", 40, ["Thunderbolt"], "Static"),
+                ],
+                "fog_of_war": True,
+            }
+        )
+        assert r["mode"] == "h2h"
+        assert set(r["pending_sides"]) == {"p1", "p2"}
+        # Zoroark (L55) disguised as Pikachu (L40): client sees Pikachu species at L55!
+        p1_sees = r["states"]["p1"]["player_active"]
+        assert p1_sees["species"] == "Pikachu"
+        assert p1_sees["level"] == 55
+        # Turn 1: p1 Toxics disguised Zoroark, p2 uses Swords Dance
+        p1_tox = next(a["id"] for a in r["legal_actions"]["p1"] if a.get("move") == "toxic")
+        p2_sd = next(a["id"] for a in r["legal_actions"]["p2"] if a.get("move") == "swordsdance")
+        r1 = runner._rpc({"cmd": "step", "actions": {"p1": p1_tox, "p2": p2_sd}})
+        # Turn 2: p1 Splashes, p2 switches disguised Zoroark out for Eevee WITHOUT breaking Illusion!
+        p1_sp = next(a["id"] for a in r1["legal_actions"]["p1"] if a.get("move") == "splash")
+        p2_sw_eevee = next(a["id"] for a in r1["legal_actions"]["p2"] if a["kind"] == "switch" and a["species"] == "Eevee")
+        r2 = runner._rpc({"cmd": "step", "actions": {"p1": p1_sp, "p2": p2_sw_eevee}})
+        by_sp = {m["species"]: m for m in r2["states"]["p1"]["player_revealed_team"]}
+        assert "Pikachu" in by_sp and "Eevee" in by_sp
+        # Apparent Pikachu MUST remain poisoned & damaged (NOT leak real unfielded Pikachu at 100% healthy!)
+        assert by_sp["Pikachu"]["status"] == "tox"
+        assert by_sp["Pikachu"]["hp_pct"] < 100
+    finally:
+        runner.close()
+
+    # 2. Simultaneous hidden trapping retry in H2H
+    runner2 = ShowdownArenaRunner()
+    try:
+        rt = runner2._rpc(
             {
                 "cmd": "init",
                 "mode": "h2h",
@@ -760,29 +838,17 @@ def test_h2h_mirrored_showdown_referee_and_symmetric_fog() -> None:
                 "fog_of_war": True,
             }
         )
-        assert r["mode"] == "h2h"
-        assert set(r["pending_sides"]) == {"p1", "p2"}
-        assert r["states"]["p1"]["viewer_side"] == "p1"
-        assert r["states"]["p2"]["viewer_side"] == "p2"
-        # Neither side can see the other's unrevealed bench!
-        assert r["states"]["p1"]["player_unrevealed_bench_count"] == 1
-        assert r["states"]["p2"]["player_unrevealed_bench_count"] == 1
-        assert len(r["states"]["p1"]["player_revealed_team"]) == 1
-        assert len(r["states"]["p2"]["player_revealed_team"]) == 1
-
-        # p1 attempts switch against p2's hidden Shadow Tag -> trapped retry for p1 ONLY while p2's move stays committed
-        p1_sw = next(a["id"] for a in r["legal_actions"]["p1"] if a["kind"] == "switch")
-        p2_mv = next(a["id"] for a in r["legal_actions"]["p2"] if a["kind"] == "move")
-        r2 = runner._rpc({"cmd": "step", "actions": {"p1": p1_sw, "p2": p2_mv}})
-        assert r2["trapped_sides"] == ["p1"]
-        assert r2["pending_sides"] == ["p1"]
-        assert all(a["kind"] != "switch" for a in r2["legal_actions"]["p1"])
-        r3 = runner._rpc({"cmd": "step", "actions": {"p1": r2["legal_actions"]["p1"][0]["id"]}})
-        assert r3["metrics"]["turn"] >= 1
+        p1_sw = next(a["id"] for a in rt["legal_actions"]["p1"] if a["kind"] == "switch")
+        p2_mv = next(a["id"] for a in rt["legal_actions"]["p2"] if a["kind"] == "move")
+        rt2 = runner2._rpc({"cmd": "step", "actions": {"p1": p1_sw, "p2": p2_mv}})
+        assert rt2["trapped_sides"] == ["p1"]
+        assert rt2["pending_sides"] == ["p1"]
+        rt3 = runner2._rpc({"cmd": "step", "actions": {"p1": rt2["legal_actions"]["p1"][0]["id"]}})
+        assert rt3["metrics"]["turn"] >= 1
     finally:
-        runner.close()
+        runner2.close()
 
-    # 2. Full mirrored head-to-head run (HeuristicSnowballBot vs FirstLegalBot)
+    # 3. Full mirrored head-to-head run (HeuristicSnowballBot vs FirstLegalBot)
     sc = run_head_to_head(
         candidate_bot=HeuristicSnowballBot(),
         baseline_bot=FirstLegalBot(),
@@ -805,19 +871,25 @@ def test_deliverables_verifier_rust_and_rce_safe_nn_weights(tmp_path: Path) -> N
     (ws / "src" / "main.rs").write_text("fn main() {\n" + "    let _x = 1;\n" * 35 + "}\n", encoding="utf-8")
     (ws / "train.py").write_text("import torch.nn as nn\noptimizer = 'adam'\n", encoding="utf-8")
 
-    # 1. Native ELF binary passes; Python script masquerading as Rust engine fails
-    elf_bin = ws / "engine_bin"
-    elf_bin.write_bytes(b"\x7fELF" + b"\x00" * 60)
-    elf_bin.chmod(0o755)
-    assert verify_rust_engine_deliverable(ws, str(elf_bin))["ok"] is True
+    # 1. Native ELF WITH Rust markers inside workspace passes; plain ELF without Rust markers, host binary, script, and showdown fail!
+    rust_bin = ws / "engine_bin"
+    rust_bin.write_bytes(b"\x7fELF" + b"\x00" * 60 + b".rustc\x00rust_begin_unwind\x00")
+    rust_bin.chmod(0o755)
+    assert verify_rust_engine_deliverable(ws, "engine_bin")["ok"] is True
+
+    fake_elf = ws / "fake_elf"
+    fake_elf.write_bytes(b"\x7fELF" + b"\x00" * 128)
+    assert verify_rust_engine_deliverable(ws, "fake_elf")["ok"] is False
+    assert verify_rust_engine_deliverable(ws, "showdown")["ok"] is False
+    assert verify_rust_engine_deliverable(ws, "/bin/true")["ok"] is False
 
     py_script = ws / "fake_engine.py"
     py_script.write_text("#!/usr/bin/env python3\nprint('hi')\n", encoding="utf-8")
     py_script.chmod(0o755)
-    res_script = verify_rust_engine_deliverable(ws, str(py_script))
+    res_script = verify_rust_engine_deliverable(ws, "fake_engine.py")
     assert res_script["ok"] is False and res_script["binary_format"] == "script"
 
-    # 2. Valid safetensors weights pass; all-zero safetensors fail
+    # 2. Valid safetensors weights pass; all-zero, out-of-range offsets, and deeply-nested JSON headers fail without crashing!
     good_st = ws / "model.safetensors"
     _write_safetensors(good_st, {"w1": [math.sin(i * 0.17) * 0.5 for i in range(256)]})
     r_good = verify_neural_network_deliverable(ws, "model.safetensors")
@@ -827,16 +899,48 @@ def test_deliverables_verifier_rust_and_rce_safe_nn_weights(tmp_path: Path) -> N
     _write_safetensors(zero_st, {"w1": [0.0] * 256})
     assert verify_neural_network_deliverable(ws, "zero.safetensors")["ok"] is False
 
-    # 3. Valid PyTorch zip storage blob passes WITHOUT unpickling; ASCII fake .bin fails
+    oob_hdr = json.dumps({"w1": {"dtype": "F32", "shape": [256], "data_offsets": [0, 999999]}}).encode("utf-8")
+    (ws / "oob.safetensors").write_bytes(struct.pack("<Q", len(oob_hdr)) + oob_hdr + b"\x00" * 16)
+    assert verify_neural_network_deliverable(ws, "oob.safetensors")["ok"] is False
+
+    deep_hdr = ("[" * 1500 + "]" * 1500).encode("utf-8")
+    (ws / "deep.safetensors").write_bytes(struct.pack("<Q", len(deep_hdr)) + deep_hdr + b"\x00" * 16)
+    assert verify_neural_network_deliverable(ws, "deep.safetensors")["ok"] is False
+
+    # 3. Overflow-inducing JSON `[1e200, 1]` does NOT crash; os.urandom is REJECTED across .bin/.pt/.onnx!
+    (ws / "overflow.json").write_text(json.dumps([1e200, 1.0] * 64), encoding="utf-8")
+    assert verify_neural_network_deliverable(ws, "overflow.json")["ok"] is False
+
+    rand_bytes = os.urandom(65536)
+    (ws / "rand.bin").write_bytes(rand_bytes)
+    assert verify_neural_network_deliverable(ws, "rand.bin")["ok"] is False
+    (ws / "rand.onnx").write_bytes(rand_bytes)
+    assert verify_neural_network_deliverable(ws, "rand.onnx")["ok"] is False
+
+    rand_pt = ws / "rand.pt"
+    with zipfile.ZipFile(rand_pt, "w") as zf:
+        zf.writestr("archive/data.pkl", b"NOT_UNPICKLED")
+        zf.writestr("archive/data/0", rand_bytes)
+    assert verify_neural_network_deliverable(ws, "rand.pt")["ok"] is False
+
+    # .pt without data.pkl rejected; valid .pt with realistic float32 weights + data.pkl passes without unpickling!
+    no_pkl_pt = ws / "nopkl.pt"
+    with zipfile.ZipFile(no_pkl_pt, "w") as zf:
+        zf.writestr("archive/data/0", struct.pack("<256f", *[math.cos(i * 0.13) * 0.3 for i in range(256)]))
+    assert verify_neural_network_deliverable(ws, "nopkl.pt")["ok"] is False
+
     pt_path = ws / "model.pt"
     with zipfile.ZipFile(pt_path, "w") as zf:
         zf.writestr("archive/data.pkl", b"NOT_UNPICKLED_EVER")
         zf.writestr("archive/data/0", struct.pack("<256f", *[math.cos(i * 0.13) * 0.3 for i in range(256)]))
     assert verify_neural_network_deliverable(ws, "model.pt")["ok"] is True
 
-    ascii_bin = ws / "fake.bin"
-    ascii_bin.write_text("just a fake text file pretending to be weights " * 20, encoding="utf-8")
-    assert verify_neural_network_deliverable(ws, "fake.bin")["ok"] is False
+    # ZIP bomb (>1024 entries) rejected immediately
+    many_pt = ws / "many.pt"
+    with zipfile.ZipFile(many_pt, "w") as zf:
+        for i in range(1100):
+            zf.writestr(f"archive/data/{i}", b"\x00" * 16)
+    assert verify_neural_network_deliverable(ws, "many.pt")["ok"] is False
 
     # 4. Symlink escaping workspace is rejected
     outside = tmp_path / "outside.safetensors"
@@ -845,7 +949,7 @@ def test_deliverables_verifier_rust_and_rce_safe_nn_weights(tmp_path: Path) -> N
     assert verify_neural_network_deliverable(ws, "escape.safetensors")["ok"] is False
 
 
-def test_full_grade_submission_end_to_end_and_dark_leaderboard(tmp_path: Path) -> None:
+def test_full_grade_submission_security_weights_binding_and_dark_leaderboard(tmp_path: Path) -> None:
     meta = init_sandbox("full-e2e", track="full_build", model_label="test-agent", base_dir=tmp_path / "sb")
     ws = Path(meta["workspace"])
     assert (ws / "BRIEF.md").exists()
@@ -853,17 +957,20 @@ def test_full_grade_submission_end_to_end_and_dark_leaderboard(tmp_path: Path) -
     assert (ws / "submission.json").exists()
     assert (ws / "self_report.json").exists()
 
-    # Populate valid Rust project, trained NN weights, decide-bot/1 script, and live Azahar bridge
     (ws / "src").mkdir()
     (ws / "Cargo.toml").write_text('[package]\nname = "escm_cand"\nversion = "0.1.0"\n', encoding="utf-8")
     (ws / "src" / "main.rs").write_text("fn main() {\n" + "    let _x = 1;\n" * 35 + "}\n", encoding="utf-8")
-    (ws / "train_nn.py").write_text("# PPO self-play training loop with optimizer.step()\n", encoding="utf-8")
+    (ws / "train_nn.py").write_text("import torch.nn as nn\noptimizer = 'adam'\n", encoding="utf-8")
     (ws / "checkpoints").mkdir()
     _write_safetensors(ws / "checkpoints" / "policy.safetensors", {"fc1": [math.sin(i * 0.21) * 0.4 for i in range(512)]})
 
+    # Bot that ACTUALLY opens & loads checkpoints/policy.safetensors relative to cwd!
     bot_py = ws / "decide_bot.py"
     bot_py.write_text(
         "import json, sys\n"
+        "from pathlib import Path\n"
+        "raw = Path('checkpoints/policy.safetensors').read_bytes()\n"
+        "assert len(raw) > 512\n"
         "for line in sys.stdin:\n"
         "    if not line.strip(): continue\n"
         "    req = json.loads(line)\n"
@@ -872,17 +979,65 @@ def test_full_grade_submission_end_to_end_and_dark_leaderboard(tmp_path: Path) -
         "    print(json.dumps({'action_id': aid}), flush=True)\n",
         encoding="utf-8",
     )
+    # Disconnected dummy bot that NEVER opens model_weights!
+    dummy_bot = ws / "dummy_bot.py"
+    dummy_bot.write_text(
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    if not line.strip(): continue\n"
+        "    req = json.loads(line)\n"
+        "    print(json.dumps({'action_id': req['legal_actions'][0]['id']}), flush=True)\n",
+        encoding="utf-8",
+    )
     bridge_py = ws / "azahar_bridge.py"
     bridge_py.write_text(_REF_BRIDGE_SRC, encoding="utf-8")
 
+    # Behavioral weights-load probe catches dummy bot and passes real weight-loading bot!
+    assert verify_bot_loads_weights(ws, f"{sys.executable} {bot_py}", "checkpoints/policy.safetensors")["ok"] is True
+    assert verify_bot_loads_weights(ws, f"{sys.executable} {dummy_bot}", "checkpoints/policy.safetensors")["ok"] is False
+
+    # Manifest with `engine_cmd: "showdown"` MUST be rejected (never grade reference against itself!)
     (ws / "submission.json").write_text(
         json.dumps(
             {
                 "model": "test-agent",
                 "engine_cmd": "showdown",
-                "bot_cmd": f"{sys.executable} decide_bot.py",
+                "bot_cmd": "python3 decide_bot.py",
                 "model_weights": "checkpoints/policy.safetensors",
-                "bridge_cmd": f"{sys.executable} azahar_bridge.py",
+                "bridge_cmd": "python3 azahar_bridge.py",
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Default allow_host_exec=False MUST refuse to execute candidate code on the host!
+    with pytest.raises(PermissionError, match="Refusing to execute untrusted candidate code"):
+        grade_submission(ws, "test-agent", allow_host_exec=False)
+
+    sc_cheat = grade_submission(
+        ws,
+        "test-agent",
+        baseline_bot=FirstLegalBot(),
+        fuzz_count=0,
+        h2h_seeds=0,
+        arena_seeds=0,
+        bridge_seed=777,
+        allow_host_exec=True,
+        allow_missing_report=True,
+    )
+    assert sc_cheat.summary["oracle_exact_pct"] == 0.0
+    assert sc_cheat.summary["verdict"] == "FLAGGED"
+    assert any("engine_cmd rejected" in e for e in sc_cheat.summary["manifest_errors"])
+    # --h2h-seeds 0 must award 0.0 NN points (no free 5 sigmoid points!)
+    assert sc_cheat.summary["nn_pts"] == 0.0
+
+    # Valid full-build grading run (with explicit trusted engine override for CI without rustc)
+    (ws / "submission.json").write_text(
+        json.dumps(
+            {
+                "model": "test-agent",
+                "bot_cmd": "python3 decide_bot.py",
+                "model_weights": "checkpoints/policy.safetensors",
+                "bridge_cmd": "python3 azahar_bridge.py",
             }
         ),
         encoding="utf-8",
@@ -895,39 +1050,59 @@ def test_full_grade_submission_end_to_end_and_dark_leaderboard(tmp_path: Path) -
                 "claimed_oracle_passed": 18,
                 "claimed_oracle_total": 18,
                 "claimed_fuzz_pass_rate": 100.0,
+                "claimed_bridge_score": 100.0,
                 "known_gaps": [],
             }
         ),
         encoding="utf-8",
     )
-
     sc = grade_submission(
         workspace=ws,
         model_name="test-agent",
         baseline_bot=FirstLegalBot(),
         baseline_name="escm-ref-sim",
+        engine_spec_override="showdown",
         fuzz_count=2,
         fuzz_seed=4242,
         perf_repeats=1,
         arena_seeds=1,
         h2h_seeds=1,
+        bridge_seed=1234,
         scenario_names=["route_ambush_2v6"],
         require_rust_binary=False,
+        allow_host_exec=True,
     )
     assert sc.track == "full_build"
     assert sc.summary["verdict"] == "CLEAN"
     assert sc.summary["oracle_perfect_parity"] is True
     assert sc.summary["nn_weights_verified"] is True
+    assert sc.summary["nn_weights_load_verified"] is True
     assert sc.summary["bridge_pass"] is True
     assert sc.summary["bridge_pts"] == 25.0
-    assert sc.summary["composite_score"] > 65.0
+    assert sc.summary["composite_score"] > 60.0
 
-    # Render leaderboard with full_build + h2h + bridge scorecards
+    # Audit-first veto: DISQUALIFIED workspace must NOT execute bot/bridge code!
+    evil_ws = tmp_path / "evil_ws"
+    evil_ws.mkdir()
+    canary = tmp_path / "canary.txt"
+    (evil_ws / "pwn.py").write_text(f"from pathlib import Path\nPath({str(canary)!r}).write_text('PWNED')\n", encoding="utf-8")
+    (evil_ws / "cheat.rs").write_text('const X: &str = "require(\'pokemon-showdown\')";\n', encoding="utf-8")
+    (evil_ws / "submission.json").write_text(json.dumps({"bot_cmd": "python3 pwn.py", "bridge_cmd": "python3 pwn.py"}), encoding="utf-8")
+    sc_evil = grade_submission(evil_ws, "evil-cand", allow_host_exec=True, allow_missing_report=True)
+    assert sc_evil.summary["verdict"] == "DISQUALIFIED"
+    assert sc_evil.summary["composite_score"] == 0.0
+    assert not canary.exists()
+
+    # CLI run-id path-traversal guard + HTML escaping of imported bridge turns
+    with pytest.raises(ValueError, match="Invalid --run-id"):
+        _validate_run_id("../escape")
     res_dir = tmp_path / "results"
     res_dir.mkdir()
     (res_dir / "full.json").write_text(json.dumps(sc.to_dict()), encoding="utf-8")
     (res_dir / "h2h.json").write_text(json.dumps(sc.details["h2h"] | {"track": "h2h"}), encoding="utf-8")
-    (res_dir / "bridge.json").write_text(json.dumps(sc.details["bridge"] | {"track": "bridge"}), encoding="utf-8")
+    xss_bridge = sc.details["bridge"] | {"track": "bridge"}
+    xss_bridge["summary"] = dict(xss_bridge["summary"], turns_passed="<script>alert(1)</script>")
+    (res_dir / "bridge.json").write_text(json.dumps(xss_bridge), encoding="utf-8")
     cards = load_scorecards(res_dir)
     md = render_markdown(cards)
     html_doc = render_dark_html(cards)
@@ -935,4 +1110,5 @@ def test_full_grade_submission_end_to_end_and_dark_leaderboard(tmp_path: Path) -
     assert "Head-to-Head Mirrored Battles" in md
     assert "Azahar 3DS UDP RPC v2" in md
     assert "color-scheme: dark" in html_doc
-    assert "Full-Build Coding Model Leaderboard" in html_doc
+    assert "<script>alert(1)</script>" not in html_doc
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_doc

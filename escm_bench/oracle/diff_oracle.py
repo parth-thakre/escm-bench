@@ -86,6 +86,10 @@ def generate_hidden_fuzz_corpus(
     return bundle
 
 
+_SAFE_IMAGE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._/-]*(?::[A-Za-z0-9._-]+|@sha256:[0-9a-f]{64})?\Z")
+_PINNED_DIGEST_RE = re.compile(r"\Aescm-bench-grade@sha256:[0-9a-f]{64}\Z")
+
+
 def build_docker_grade_argv(
     image: str,
     inner_cmd: str,
@@ -97,6 +101,8 @@ def build_docker_grade_argv(
     container_name: str | None = None,
 ) -> list[str]:
     """Build a locked-down `docker run` command with NO network, NO Node in image, and read-only rootfs."""
+    if not _SAFE_IMAGE_RE.fullmatch(image):
+        raise ValueError(f"Unsafe or invalid Docker image reference: {image!r}")
     argv = [
         "docker",
         "run",
@@ -123,9 +129,6 @@ def build_docker_grade_argv(
     return argv
 
 
-_PINNED_DIGEST_RE = re.compile(r"\Aescm-bench-grade@sha256:[0-9a-f]{64}\Z")
-
-
 def _is_pinned_isolated_spec(engine_spec: str) -> bool:
     """Require ONLY local `escm-bench-grade:latest` or exact `escm-bench-grade@sha256:<64-hex>`."""
     if not engine_spec.startswith("docker:"):
@@ -141,7 +144,10 @@ def _resolve_engine_argv(
     container_name: str | None = None,
 ) -> list[str]:
     if engine_spec.startswith("cmd:"):
-        return shlex.split(engine_spec[len("cmd:") :])
+        argv = shlex.split(engine_spec[len("cmd:") :])
+        if not argv:
+            raise ValueError("Empty cmd: engine spec")
+        return argv
     if engine_spec.startswith("docker:"):
         if shutil.which("docker") is None:
             raise RuntimeError("Docker CLI is not installed on this machine; run on a Docker host or use cmd:...")
@@ -168,8 +174,8 @@ def run_candidate_engine(
 ) -> tuple[dict[str, Any] | None, str | None, float]:
     """Execute a candidate engine safely; returns `(parsed_response, error_message, elapsed_sec)`.
 
-    Never crashes the grader on candidate timeouts, non-zero exits, or malformed JSON; kills timed-out
-    Docker containers explicitly so no runaway processes remain.
+    Never crashes the grader on candidate timeouts, missing executables, malformed specs,
+    non-zero exits, or malformed JSON; kills timed-out Docker containers explicitly.
     """
     t0 = time.perf_counter()
     if engine_spec == "showdown":
@@ -177,15 +183,34 @@ def run_candidate_engine(
         return resp, None, max(1e-6, time.perf_counter() - t0)
 
     container_name = f"escm-grade-{secrets.token_hex(6)}" if engine_spec.startswith("docker:") else None
-    argv = _resolve_engine_argv(engine_spec, docker_cpus=docker_cpus, container_name=container_name)
+    try:
+        argv = _resolve_engine_argv(engine_spec, docker_cpus=docker_cpus, container_name=container_name)
+    except (ValueError, RuntimeError) as exc:
+        return None, str(exc), max(1e-6, time.perf_counter() - t0)
+
     payload_bytes = json.dumps({"protocol": ORACLE_PROTOCOL, "cases": cases}).encode("utf-8")
+    sanitized_env = (
+        None
+        if engine_spec.startswith("docker:")
+        else {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": "/tmp",
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
+            "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONNOUSERSITE": "1",
+        }
+    )
     try:
         proc = subprocess.run(
             argv,
+            env=sanitized_env,
             input=payload_bytes,
             capture_output=True,
             timeout=timeout_sec,
         )
+    except OSError as exc:
+        return None, f"Failed to execute candidate engine: {exc}", max(1e-6, time.perf_counter() - t0)
     except subprocess.TimeoutExpired:
         if container_name:
             try:

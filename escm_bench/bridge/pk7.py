@@ -1,23 +1,21 @@
-"""Clean Gen 7 USUM live-RAM PK7 encoder & decoder (484-byte battle party slot format).
+"""Gen 7 USUM live-RAM PK7 encoder & decoder (484-byte `0x1E4` battle party slot format).
 
-Implements the standard Gen 7 PK7 binary layout (publicly documented by PKHeX / 3DS community):
+Block shuffle & LCG XOR match PKHeX `PokeCrypto.Encrypt67` / `Decrypt67` identically:
   - Bytes 0x00..0x04: Encryption Constant (EC, u32 LE)
   - Bytes 0x04..0x06: Sanity (u16 LE, 0)
   - Bytes 0x06..0x08: 16-bit additive checksum of decrypted bytes 0x08..0xE8 (112 u16 words)
-  - Bytes 0x08..0xE8: Four 56-byte blocks shuffled by `sv = ((ec >> 13) & 0x1F) % 24`, then XOR-encrypted
-                     with Gen 7 LCG (`seed = (0x41C64E6D * seed + 0x00006073) & 0xFFFFFFFF`, key = seed >> 16)
-  - Bytes 0xE8..0x158: Live RAM party extension padding (zeroed in synthetic slots)
-  - Bytes 0x158..0x174: Encrypted 28-byte party stats tail (XOR-encrypted with fresh LCG seeded from EC):
+  - Bytes 0x08..0xE8: Four 56-byte logical blocks (A, B, C, D).
+      `sv = ((ec >> 13) & 0x1F) % 24`.
+      To decrypt (unshuffle): `logical[b] = physical[BLOCK_POSITION[sv][b]]`.
+      To encrypt (shuffle):   `physical[BLOCK_POSITION[sv][b]] = logical[b]`.
+      Then XOR-encrypted with Gen 7 LCG (`seed = (0x41C64E6D * seed + 0x00006073) & 0xFFFFFFFF`, key = seed >> 16).
+  - Bytes 0xE8..0x158: Live USUM RAM battle party extension (note: standard 260-byte save-file PK7
+                       puts party stats at +0xE8, whereas live USUM 484-byte `0x1E4` RAM party
+                       slots place the encrypted 28-byte party stats tail at +0x158).
+  - Bytes 0x158..0x174: Encrypted 28-byte party stats tail (fresh LCG seeded from EC):
       +0x00 u32 status_word (0=none, 1..7=slp, 0x08=psn, 0x10=brn, 0x20=frz, 0x40=par, 0x80=tox)
       +0x04 u8  level
-      +0x08 u16 hp
-      +0x0A u16 max_hp
-      +0x0C u16 atk
-      +0x0E u16 def
-      +0x10 u16 spe
-      +0x12 u16 spa
-      +0x14 u16 spd
-  - Total live RAM slot stride: 0x1E4 (484 bytes).
+      +0x08 u16 hp, max_hp, atk, def, spe, spa, spd
 """
 
 from __future__ import annotations
@@ -29,9 +27,10 @@ PK7_LIVE_STRIDE = 0x1E4  # 484 bytes
 PK7_PARTY_TAIL_OFF = 0x158
 PK7_PARTY_TAIL_LEN = 28
 
-# Standard Gen 6/7 24-order 4-block shuffle table:
-# BLOCK_ORDER[sv][physical_slot] = logical_block_index (0=A, 1=B, 2=C, 3=D)
-BLOCK_ORDER: tuple[tuple[int, int, int, int], ...] = (
+# Exact PKHeX `PokeCrypto.BlockPosition` table:
+# During Decrypt67 (unshuffling): logical block `b` comes from physical slot `BLOCK_POSITION[sv][b]`.
+# During Encrypt67 (shuffling):   logical block `b` is placed into physical slot `BLOCK_POSITION[sv][b]`.
+BLOCK_POSITION: tuple[tuple[int, int, int, int], ...] = (
     (0, 1, 2, 3), (0, 1, 3, 2), (0, 2, 1, 3), (0, 3, 1, 2),
     (0, 2, 3, 1), (0, 3, 2, 1), (1, 0, 2, 3), (1, 0, 3, 2),
     (2, 0, 1, 3), (3, 0, 1, 2), (2, 0, 3, 1), (3, 0, 2, 1),
@@ -39,6 +38,8 @@ BLOCK_ORDER: tuple[tuple[int, int, int, int], ...] = (
     (2, 3, 0, 1), (3, 2, 0, 1), (1, 2, 3, 0), (1, 3, 2, 0),
     (2, 1, 3, 0), (3, 1, 2, 0), (2, 3, 1, 0), (3, 2, 1, 0),
 )
+# Backward-compatible alias
+BLOCK_ORDER = BLOCK_POSITION
 
 
 def _lcg_xor(data: bytearray, seed: int) -> bytearray:
@@ -60,7 +61,7 @@ def _checksum_08_e8(plain_08_e8: bytes | bytearray) -> int:
 
 
 def encrypt_pk7(decrypted: bytes | bytearray) -> bytes:
-    """Encrypt a decrypted 484-byte live-RAM PK7 buffer (computing checksum, shuffling blocks, XORing)."""
+    """Encrypt a decrypted 484-byte live-RAM PK7 buffer matching PKHeX `Encrypt67` block shuffle."""
     if len(decrypted) < PK7_LIVE_STRIDE:
         raise ValueError(f"Expected >= {PK7_LIVE_STRIDE} bytes, got {len(decrypted)}")
     raw = bytearray(decrypted[:PK7_LIVE_STRIDE])
@@ -72,10 +73,12 @@ def encrypt_pk7(decrypted: bytes | bytearray) -> bytes:
     struct.pack_into("<H", raw, 0x06, chk)
 
     logical = [plain_body[i * 56 : (i + 1) * 56] for i in range(4)]
-    order = BLOCK_ORDER[sv]
-    shuffled = bytearray()
-    for phys_idx in range(4):
-        shuffled.extend(logical[order[phys_idx]])
+    pos = BLOCK_POSITION[sv]
+    # Place logical block `b` into physical slot `pos[b]` (matches PKHeX Shuffle67(BlockPositionInvert[sv]))
+    physical: list[bytes] = [b""] * 4
+    for b in range(4):
+        physical[pos[b]] = logical[b]
+    shuffled = bytearray(b"".join(physical))
 
     raw[0x08:0xE8] = _lcg_xor(shuffled, ec)
     tail = bytearray(raw[PK7_PARTY_TAIL_OFF : PK7_PARTY_TAIL_OFF + PK7_PARTY_TAIL_LEN])
@@ -84,7 +87,7 @@ def encrypt_pk7(decrypted: bytes | bytearray) -> bytes:
 
 
 def decrypt_pk7(encrypted: bytes | bytearray) -> dict[str, Any]:
-    """Decrypt a 484-byte encrypted live-RAM PK7 buffer and parse core battle fields."""
+    """Decrypt a 484-byte encrypted live-RAM PK7 buffer matching PKHeX `Decrypt67` block unshuffle."""
     if len(encrypted) < PK7_LIVE_STRIDE:
         raise ValueError(f"Expected >= {PK7_LIVE_STRIDE} bytes, got {len(encrypted)}")
     raw = bytearray(encrypted[:PK7_LIVE_STRIDE])
@@ -93,10 +96,10 @@ def decrypt_pk7(encrypted: bytes | bytearray) -> dict[str, Any]:
     sv = ((ec >> 13) & 0x1F) % 24
 
     unxored = _lcg_xor(bytearray(raw[0x08:0xE8]), ec)
-    order = BLOCK_ORDER[sv]
-    logical: list[bytes] = [b""] * 4
-    for phys_idx in range(4):
-        logical[order[phys_idx]] = bytes(unxored[phys_idx * 56 : (phys_idx + 1) * 56])
+    physical = [bytes(unxored[i * 56 : (i + 1) * 56]) for i in range(4)]
+    pos = BLOCK_POSITION[sv]
+    # Logical block `b` comes from physical slot `pos[b]` (matches PKHeX Decrypt67 Shuffle67(sv))
+    logical = [physical[pos[b]] for b in range(4)]
     plain_body = b"".join(logical)
     computed_chk = _checksum_08_e8(plain_body)
 
@@ -119,6 +122,7 @@ def decrypt_pk7(encrypted: bytes | bytearray) -> dict[str, Any]:
 
     return {
         "ec": ec,
+        "sv": sv,
         "checksum_valid": stored_chk == computed_chk,
         "species": species,
         "item": item,

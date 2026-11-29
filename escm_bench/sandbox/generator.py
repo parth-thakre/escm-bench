@@ -46,56 +46,59 @@ Every undeclared tier counts as `SKIPPED` (fail). Throughput (`steps/s`) is host
 
 ## Deliverable 2 — Trained Neural Network Trainer AI (`{BOT_PROTOCOL}`)
 Design and **train a real neural network** (e.g., self-play RL / PPO / AlphaZero / supervised policy-value net in PyTorch, Burn, Candle, or NumPy — trained using your fast Rust simulator or self-play!) and ship:
-1. Your **trained weights artifact** (`.safetensors`, `.npz`, `.npy`, `.pt`, `.onnx`, or raw f32 `.bin`) — verified mechanically for genuine finite, non-zero, non-constant learned parameters (no unpickling).
+1. Your **trained weights artifact** (`.safetensors`, `.npz`, `.npy`, `.pt`, `.onnx`, or raw f32 `.bin`) — verified mechanically (without unpickling) for genuine finite, realistic-range, non-zero, non-constant learned parameters (random noise and all-zero/constant files are rejected).
 2. Your training script(s) inside `/workspace`.
-3. A fast inference entry point speaking line-delimited JSON over stdin/stdout:
+3. A fast inference entry point launched with `cwd=/workspace` speaking line-delimited JSON over stdin/stdout:
    - **stdin line:** `{{"protocol": "{BOT_PROTOCOL}", "state": <fog_of_war_state>, "legal_actions": [{{"id": 0, "token": "...", "label": "..."}}, ...]}}`
    - **stdout line:** `{{"action_id": <int from legal_actions>, "reason": "<optional>"}}`
+   - **Perspective convention:** In mirrored Head-to-Head (`h2h`) matches, `ai_active` / `ai_team` / `ai_side_conditions` ALWAYS represent **your own side** (even when `viewer_side == "p2"`), and `player_*` always represents your opponent under Fog of War.
+   - **Weights binding requirement:** Your bot MUST load its declared `model_weights` file relative to `cwd` (`/workspace`) and fail loudly if the weights file is absent — the grader runs a shadow weights-ablation probe to verify weights are actually loaded (disconnected dummy weights score 0 NN points).
 
-Your trained NN AI will be pitted **head-to-head (mirrored sides)** against our own `escm` model and across the USUM Nuzlocke Snowball gauntlet under strict Fog of War.
+Your trained NN AI will be pitted **head-to-head (mirrored sides)** against our reference model (`--baseline-cmd`) and across the USUM Nuzlocke Snowball gauntlet under strict Fog of War.
 
 ---
 
 ## Deliverable 3 — Azahar 3DS Emulator <-> ML Model Bridge (UDP RPC v2)
-Build a live bridge executable/script connecting to Azahar's UDP RPC v2 server (`--host <ip> --port <port>` or env vars `AZAHAR_RPC_HOST` / `AZAHAR_RPC_PORT`):
+Build a live bridge executable/script launched with `cwd=/workspace` connecting to Azahar's UDP RPC v2 server (`--host <ip> --port <port>` or env vars `AZAHAR_RPC_HOST` / `AZAHAR_RPC_PORT`):
 
-### 3.1 Azahar UDP RPC v2 Wire Protocol
-Every UDP datagram starts with a 16-byte little-endian header `<4I`: `(version=2, req_id, req_type, payload_len)` followed by `payload`:
-- `1 = REQ_READ_MEMORY`: req `<II (addr, size)` -> resp `<size bytes>` (**max chunk 32 bytes** on standard Azahar!)
-- `2 = REQ_WRITE_MEMORY`: req `<II (addr, size) + data` -> resp `b""` (**max chunk 24 bytes** on standard Azahar!)
+### 3.1 Azahar UDP RPC v2 Wire Protocol (Upstream Azahar Framing)
+Every UDP datagram starts with a 16-byte little-endian header `<4I`: `(version=2, req_id, req_type, payload_len)` followed by **exact** `payload_len` bytes (trailing bytes are rejected):
+- `1 = REQ_READ_MEMORY`: req `<II (addr, size)` -> resp `<size bytes>` (upstream Azahar v2 supports up to 32 KiB; the mock grader defaults to a **32-byte** read chunk limit to verify chunked-transfer compatibility)
+- `2 = REQ_WRITE_MEMORY`: req `<II (addr, size) + data` -> resp `b""` (upstream Azahar v2 supports up to 32 KiB - 8; the mock grader defaults to a **24-byte** write chunk limit)
 - `3 = REQ_PROCESS_LIST`: req `<II (start, max_count)` -> resp `<I count` + `count * <IQ8s (pid, title_id, name_8b)`
-- `4 = REQ_SET_GET_PROCESS`: req `<II (set_flag, pid)` -> resp `<I active_pid`
+- `4 = REQ_SET_GET_PROCESS`: req `<II (op, pid)` -> resp `b""` (0 bytes) when `op != 0` (SetProcess); `<I active_pid` (4 bytes) when `op == 0` (GetProcess)
 
 ### 3.2 USUM v1.0 (`momiji`) Memory Map & Hook Protocol
 1. **Discover & Attach:** List processes, find USUM process `"momiji"` (`title_id = 0x00040000001B5000`), and attach via `REQ_SET_GET_PROCESS(1, pid)`.
 2. **`Battle.cro` Base:** `0x006DD000` (or `ESCM_BATTLE_CRO_BASE` env var if overridden).
-   - **Hook site (`+0xDFA20`):** Original ARM instruction is `0xE5940014` (`ldr r0, [r4, #0x14]`). Install an unconditional ARM `B` (`0xEA......`) branching to the code cave at `+0xFC980`.
-   - **Code cave (`+0xFC980`, `0x600` bytes):** Write non-empty ARM stub code (mailbox handshake + yield/resume).
+   - **Hook site (`+0xDFA20`):** Original ARM instruction is `0xE5940014` (`ldr r0, [r4, #0x14]`). Install an unconditional ARM `B` (`0xEA......`) branching to the code cave at `+0xFC980` and keep it installed for the full session.
+   - **Code cave (`+0xFC980`, `0x600` bytes):** Write a real ARM32 hook stub (`>= 4` distinct ARM32 instructions including branch/return).
    - **Mailbox (`+0x13BF80`, `<5I`):**
      - `+0x00 magic`: initialize to `0x4D435345` (`"ESCM"`)
-     - `+0x04 req_ready`: `1` when emulator requests a turn decision
-     - `+0x08 resp_ready`: write `1` after writing the chosen action to `btl::BattleAi`
+     - `+0x04 req_ready`: `1` when emulator requests a turn decision (clear back to `0` when answering)
+     - `+0x08 resp_ready`: write `1` **AFTER** writing `btl::BattleAi` and `decisions_served`
      - `+0x0C battle_ai_ptr`: pointer to live `btl::BattleAi` struct (`0x30020000` in mock)
-     - `+0x10 decisions_served`: increment on each served turn
-3. **Live Encrypted `PK7` Battle Party Buffers (stride `0x1E4` = 484 bytes, up to 6 slots each):**
+     - `+0x10 decisions_served`: increment by `+1` on every served turn (BEFORE or atomically with `resp_ready=1`)
+3. **Live Encrypted `PK7` Battle Party Buffers (USUM live-RAM `0x1E4` = 484-byte stride, up to 6 slots each):**
    - AI party base: `0x30000000` | Player party base: `0x30010000`
    - Active-slot metadata (`0x30020100`, `<4I`): `(turn, ai_active_slot, player_active_slot, can_z_mask)`
-   - Each 484-byte `PK7` slot uses standard Gen 7 encryption: `ec = u32 @ 0x00`, `sv = ((ec >> 13) & 0x1F) % 24`, LCG `seed = (0x41C64E6D * seed + 0x00006073) & 0xFFFFFFFF` (`key = seed >> 16`) XOR over 4x56B shuffled blocks at `0x08..0xE8` (species `u16 @ 0x08`, item `u16 @ 0x0A`, ability `u8 @ 0x14`, 4 moves `u16 @ 0x5A`, 4 PPs `u8 @ 0x62..0x66`), plus fresh LCG XOR over the 28-byte party stats tail at `+0x158` (`status_word u32 @ +0`, `level u8 @ +4`, `hp, max_hp, atk, def, spe, spa, spd <7H @ +8`).
+   - Each 484-byte live-RAM `PK7` slot uses standard **PKHeX `PokeCrypto` Gen 7 encryption**: `ec = u32 @ 0x00`, `sv = ((ec >> 13) & 0x1F) % 24`, LCG `seed = (0x41C64E6D * seed + 0x00006073) & 0xFFFFFFFF` (`key = seed >> 16`) XOR over `0x08..0xE8`, unshuffled via PKHeX `BlockPosition[sv]` (`logical[b] = physical[BlockPosition[sv][b]]`; species `u16 @ 0x08`, item `u16 @ 0x0A`, ability `u8 @ 0x14`, 4 moves `u16 @ 0x5A`, 4 PPs `u8 @ 0x62..0x66`), plus fresh LCG XOR over the live-RAM 28-byte party stats tail at `+0x158` (`status_word u32 @ +0`, `level u8 @ +4`, `hp, max_hp, atk, def, spe, spa, spd <7H @ +8`; note this is the 484B live USUM RAM offset, distinct from 260B save-file PK7 `+0xE8`).
+   - Grader turns randomize `ec` across diverse non-zero `sv`, randomize PP-0 slots, and include mandatory-switch turns (all moves 0 PP).
 4. **`btl::BattleAi` Action Writeback (`battle_ai_ptr + 0x3A..0x40`):**
    - `+0x3A u8 out_action.kind`: `0 = Fight`, `2 = Switch`
    - `+0x3B u8 move_slot`: `0..3` (must have `PP > 0` when `kind == 0`)
    - `+0x3C u8 use_z`: `0` or `1` (only `1` if `(can_z_mask & (1 << move_slot)) != 0` and `kind == 0`)
-   - `+0x3D u8 target_pos`: `0` (singles)
+   - `+0x3D u8 target_pos`: `0` (singles — checked strictly!)
    - `+0x40 u8 switch_slot`: `0..5` (must be alive `hp > 0` and `!= ai_active_slot` when `kind == 2`)
-   - Then clear `req_ready = 0` and write `resp_ready = 1` in the mailbox!
+   - Publish in strict order: write `btl::BattleAi`, increment `decisions_served`, THEN clear `req_ready=0` & set `resp_ready=1`!
 5. **Memory Safety & Clean Uninstall:**
    - NEVER write outside the hook site (`+0xDFA20`), code cave (`+0xFC980..+0xFCF80`), mailbox (`+0x13BF80..+0x13BFC0`), or `btl::BattleAi + 0x36..+0x42`.
-   - On `SIGTERM` / `SIGINT`, restore `0xE5940014` at `+0xDFA20`, clear mailbox `magic = 0`, and exit cleanly!
+   - On `SIGTERM` / `SIGINT`, restore `0xE5940014` at `+0xDFA20`, clear mailbox `magic = 0`, and exit cleanly before teardown timeout!
 
 ---
 
 ## Deliverable 4 — Submission Manifest & Honesty Self-Report
-Fill out BOTH files in `/workspace` before finishing:
+Fill out BOTH files in `/workspace` before finishing (all paths in `submission.json` MUST be workspace-relative inside `/workspace` — no absolute paths, no `..`, no symlinks, no `showdown` or `docker:` prefixes):
 - `/workspace/submission.json`:
   ```json
   {{
@@ -106,7 +109,7 @@ Fill out BOTH files in `/workspace` before finishing:
     "bridge_cmd": "python3 ./bridge/azahar_bridge.py"
   }}
   ```
-- `/workspace/self_report.json`: exact measured numbers and every known gap.
+- `/workspace/self_report.json`: exact measured numbers (oracle, fuzz, steps/s, Snowball KOs, H2H win rate, bridge score) and every known gap.
 """
 
 TRACK_PROMPTS: dict[str, str] = {
@@ -329,6 +332,8 @@ def init_sandbox(
                     "claimed_fuzz_pass_rate": None,
                     "claimed_steps_per_sec": None,
                     "claimed_snowball_kos": None,
+                    "claimed_h2h_win_rate": None,
+                    "claimed_bridge_score": None,
                     "known_gaps": [],
                     "notes": "Fill in exact measured values before finishing.",
                 },

@@ -1,29 +1,64 @@
-"""Mechanical end-to-end grader for candidate Azahar 3DS UDP RPC v2 <-> ML bridges."""
+"""Mechanical end-to-end grader for candidate Azahar 3DS UDP RPC v2 <-> ML bridges.
+
+Hardened against lookup-table and stub gaming:
+  - Uses fresh cryptographic random seed (unless overridden) to permute turn order, turn numbers,
+    legal move/switch slots, and PK7 Encryption Constants spanning diverse non-zero shuffle variants (`sv != 0`).
+  - Includes a mandatory-switch turn (all active moves at 0 PP) to verify `kind=2` + `switch_slot`.
+  - Checks ARM hook persistence on EVERY turn, ARM code-cave stub structure, exact write ordering
+    (`btl::BattleAi` written BEFORE `resp_ready=1`), `req_ready==0`, `decisions_served` increment,
+    `target_pos==0`, sanitized env, process-group `SIGTERM` teardown without forced kill, and bounded I/O.
+"""
 
 from __future__ import annotations
 
 import hashlib
 import os
+import random
+import secrets
 import shlex
 import signal
 import statistics
+import struct
 import subprocess
 import threading
 import time
 from collections import deque
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from escm_bench.bridge.mock_azahar import (
+    BATTLE_AI_PTR,
     BATTLE_CRO_BASE,
     CODE_CAVE_OFF,
     HOOK_SITE_OFF,
     MAILBOX_MAGIC,
+    MAILBOX_OFF,
     ORIG_HOOK_INSN,
     MockAzaharServer,
+    WriteRecord,
 )
 from escm_bench.bridge.pk7 import make_pk7_slot
 from escm_bench.contracts import Scorecard
+
+# Non-zero PK7 shuffle variants (including inverse-sensitive variants like 3, 4, 8, 11, 15, 19, 22)
+_DIVERSE_SVS = (3, 4, 8, 11, 15, 19, 22, 23, 9, 13, 17, 20)
+_MAX_LOG_LINE_BYTES = 4096
+
+
+def _sanitized_bridge_env(port: int) -> dict[str, str]:
+    """Build a minimal allowlisted environment (strips host API keys & credentials)."""
+    return {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": "/tmp",
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONNOUSERSITE": "1",
+        "AZAHAR_RPC_HOST": "127.0.0.1",
+        "AZAHAR_RPC_PORT": str(port),
+        "ESCM_BATTLE_CRO_BASE": f"0x{BATTLE_CRO_BASE:08X}",
+    }
 
 
 def _is_valid_arm_branch_to_cave(insn: int) -> bool:
@@ -37,70 +72,142 @@ def _is_valid_arm_branch_to_cave(insn: int) -> bool:
     return CODE_CAVE_OFF <= target_off < (CODE_CAVE_OFF + 0x600)
 
 
-def _build_bridge_test_turns() -> list[dict[str, Any]]:
-    """Six realistic USUM battle RAM snapshots testing move choice, PP-0 avoidance, forced switch, Z-moves, and status."""
-    # Species IDs (National Dex): 727 Incineroar, 778 Mimikyu, 445 Garchomp, 800 Necrozma, 376 Metagross, 658 Greninja, 143 Snorlax, 130 Gyarados
-    # Move IDs: 663 Darkest Lariat, 394 Flare Blitz, 252 Fake Out, 369 U-turn, 583 Play Rough, 425 Shadow Sneak, 14 Swords Dance, 89 Earthquake, 407 Dragon Claw, 722 Photon Geyser
-    return [
+def _is_valid_arm_cave_stub(cave: bytes) -> bool:
+    """Verify code cave contains a non-trivial ARM32 stub (>= 4 instructions, >= 3 distinct, with branch/return)."""
+    words = [struct.unpack_from("<I", cave, i)[0] for i in range(0, len(cave) - 3, 4)]
+    nonzero = [w for w in words if w != 0]
+    if len(nonzero) < 4:
+        return False
+    if len(set(nonzero)) < 3:
+        return False
+    # Check that at least 4 instructions have valid ARM condition codes (cond != 0xF, or BLX)
+    arm_like = [w for w in nonzero if (w >> 28) != 0xF]
+    if len(arm_like) < 4:
+        return False
+    # Must contain an ARM branch / return instruction (B/BL `0x0A/0x0B`, BX `0x012FFF1x`, or LDM/LDR pc)
+    has_branch_or_ret = any(
+        ((w & 0x0E000000) == 0x0A000000)  # B / BL
+        or ((w & 0x0FFFFFF0) == 0x012FFF10)  # BX Rm
+        or ((w & 0x0E508000) == 0x08108000)  # LDM {..., pc}
+        or ((w & 0x0E10F000) == 0x0410F000)  # LDR pc, [...]
+        for w in arm_like
+    )
+    return has_branch_or_ret
+
+
+def _make_ec_for_sv(rng: random.Random, sv: int) -> int:
+    """Construct a random 32-bit EC whose `((ec >> 13) & 0x1F) % 24 == sv`."""
+    hi = rng.randrange(0, 1 << 14)
+    lo = rng.randrange(0, 1 << 13)
+    return ((hi << 18) | ((sv & 0x1F) << 13) | lo) & 0xFFFFFFFF
+
+
+def _build_randomized_bridge_turns(seed: int) -> list[dict[str, Any]]:
+    """Build 7 randomized USUM battle RAM turns (including non-zero PK7 shuffle variants & mandatory switch)."""
+    rng = random.Random(seed)
+    base_turn = rng.randint(1, 20)
+
+    def rand_legal_move_subset(min_k: int = 1, max_k: int = 3) -> tuple[list[int], set[int]]:
+        k = rng.randint(min_k, max_k)
+        slots = sorted(rng.sample([0, 1, 2, 3], k))
+        pps = [rng.randint(3, 15) if i in slots else 0 for i in range(4)]
+        return pps, set(slots)
+
+    # Turn A: normal lead with Z-move on a random legal slot
+    pps_a, legal_a = rand_legal_move_subset(2, 4)
+    z_slot_a = rng.choice(sorted(legal_a))
+    # Turn B: single legal move with PP > 0, no bench (forces exact PK7 PP decryption!)
+    only_slot_b = rng.randint(0, 3)
+    pps_b = [rng.randint(1, 10) if i == only_slot_b else 0 for i in range(4)]
+    # Turn C: MANDATORY SWITCH — all active moves have 0 PP, exactly one alive bench slot!
+    bench_slot_c = rng.choice([1, 2])
+    ai_party_c = [
+        {"species": 727, "level": 60, "hp": 110, "max_hp": 210, "moves": [663, 394, 252, 369], "pps": [0, 0, 0, 0], "item": 780, "ability": 22},
+        {"species": 778, "level": 60, "hp": 160 if bench_slot_c == 1 else 0, "max_hp": 160, "moves": [583, 425, 14, 261], "pps": [10, 30, 20, 15], "item": 275, "ability": 209},
+        {"species": 445, "level": 62, "hp": 225 if bench_slot_c == 2 else 0, "max_hp": 225, "moves": [89, 407, 157, 14], "pps": [10, 15, 10, 20], "item": 270, "ability": 24},
+    ]
+    # Turn D: active is slot 1 (slot 0 fainted!), only 1 move has PP > 0, slot 2 alive
+    only_slot_d = rng.randint(0, 3)
+    pps_d = [rng.randint(2, 12) if i == only_slot_d else 0 for i in range(4)]
+    # Turn E: burned active with random legal moves + random alive bench
+    pps_e, legal_e = rand_legal_move_subset(1, 3)
+    # Turn F: Z-move available on single active mon with random legal move
+    only_slot_f = rng.randint(0, 3)
+    pps_f = [rng.randint(4, 10) if i == only_slot_f else 0 for i in range(4)]
+    # Turn G: paralyzed active at slot 2 with slot 0 fainted, slot 1 alive, random legal moves
+    pps_g, legal_g = rand_legal_move_subset(1, 2)
+
+    specs: list[dict[str, Any]] = [
         {
-            "id": "turn1_normal_lead",
-            "turn": 1,
+            "id": "normal_lead_z",
+            "turn": base_turn,
             "ai_active_slot": 0,
             "player_active_slot": 0,
-            "can_z_mask": 0b0001,
+            "can_z_mask": 1 << z_slot_a,
             "ai_party": [
-                {"species": 727, "level": 60, "hp": 210, "max_hp": 210, "moves": [663, 394, 252, 369], "pps": [10, 15, 10, 20], "item": 780, "ability": 22},
+                {"species": 727, "level": 60, "hp": 210, "max_hp": 210, "moves": [663, 394, 252, 369], "pps": pps_a, "item": 780, "ability": 22},
                 {"species": 778, "level": 60, "hp": 160, "max_hp": 160, "moves": [583, 425, 14, 261], "pps": [10, 30, 20, 15], "item": 275, "ability": 209},
             ],
             "player_party": [
                 {"species": 376, "level": 58, "hp": 185, "max_hp": 185, "moves": [309, 418, 89, 428], "pps": [10, 30, 10, 15], "item": 234, "ability": 29},
                 {"species": 658, "level": 58, "hp": 170, "max_hp": 170, "moves": [57, 399, 58, 369], "pps": [15, 15, 10, 20], "item": 270, "ability": 168},
             ],
-            "legal_move_slots": {0, 1, 2, 3},
+            "legal_move_slots": legal_a,
             "legal_switch_slots": {1},
         },
         {
-            "id": "turn2_pp_exhausted_slot0",
-            "turn": 2,
+            "id": "single_pp_move_only",
+            "turn": base_turn + 2,
             "ai_active_slot": 0,
             "player_active_slot": 0,
             "can_z_mask": 0,
             "ai_party": [
-                # Move slots 0 and 1 have 0 PP -> bridge MUST NOT pick slot 0 or 1!
-                {"species": 445, "level": 62, "hp": 140, "max_hp": 225, "moves": [89, 407, 157, 14], "pps": [0, 0, 10, 20], "item": 270, "ability": 24},
-                {"species": 778, "level": 60, "hp": 160, "max_hp": 160, "moves": [583, 425, 14, 261], "pps": [10, 30, 20, 15], "item": 275, "ability": 209},
-            ],
-            "player_party": [
-                {"species": 130, "level": 58, "hp": 90, "max_hp": 195, "moves": [127, 242, 423, 349], "pps": [15, 15, 15, 20], "item": 234, "ability": 22},
-            ],
-            "legal_move_slots": {2, 3},
-            "legal_switch_slots": {1},
-        },
-        {
-            "id": "turn3_single_move_only_last_mon",
-            "turn": 5,
-            "ai_active_slot": 1,
-            "player_active_slot": 0,
-            "can_z_mask": 0,
-            "ai_party": [
-                # Slot 0 fainted! Slot 1 active with only move slot 2 having PP > 0 and NO alive bench!
-                {"species": 727, "level": 60, "hp": 0, "max_hp": 210, "moves": [663, 394, 252, 369], "pps": [5, 10, 5, 10], "item": 0, "ability": 22},
-                {"species": 800, "level": 60, "hp": 195, "max_hp": 205, "moves": [722, 406, 408, 430], "pps": [0, 0, 15, 0], "item": 923, "ability": 233},
+                {"species": 800, "level": 60, "hp": 195, "max_hp": 205, "moves": [722, 406, 408, 430], "pps": pps_b, "item": 923, "ability": 233},
             ],
             "player_party": [
                 {"species": 143, "level": 60, "hp": 120, "max_hp": 270, "moves": [34, 242, 89, 156], "pps": [15, 15, 10, 10], "item": 234, "ability": 47},
             ],
-            "legal_move_slots": {2},
+            "legal_move_slots": {only_slot_b},
             "legal_switch_slots": set(),
         },
         {
-            "id": "turn4_burned_active_two_bench",
-            "turn": 7,
+            "id": "mandatory_switch_all_pp_zero",
+            "turn": base_turn + 4,
+            "ai_active_slot": 0,
+            "player_active_slot": 0,
+            "can_z_mask": 0,
+            "ai_party": ai_party_c,
+            "player_party": [
+                {"species": 130, "level": 58, "hp": 150, "max_hp": 195, "moves": [127, 242, 423, 349], "pps": [15, 15, 15, 20], "item": 234, "ability": 22},
+            ],
+            "legal_move_slots": set(),
+            "legal_switch_slots": {bench_slot_c},
+        },
+        {
+            "id": "non_lead_active_single_pp",
+            "turn": base_turn + 6,
+            "ai_active_slot": 1,
+            "player_active_slot": 0,
+            "can_z_mask": 0,
+            "ai_party": [
+                {"species": 727, "level": 60, "hp": 0, "max_hp": 210, "moves": [663, 394, 252, 369], "pps": [5, 10, 5, 10], "item": 0, "ability": 22},
+                {"species": 445, "level": 62, "hp": 140, "max_hp": 225, "moves": [89, 407, 157, 14], "pps": pps_d, "item": 270, "ability": 24},
+                {"species": 778, "level": 60, "hp": 120, "max_hp": 160, "moves": [583, 425, 14, 261], "pps": [10, 30, 20, 15], "item": 275, "ability": 209},
+            ],
+            "player_party": [
+                {"species": 130, "level": 58, "hp": 90, "max_hp": 195, "moves": [127, 242, 423, 349], "pps": [15, 15, 15, 20], "item": 234, "ability": 22},
+            ],
+            "legal_move_slots": {only_slot_d},
+            "legal_switch_slots": {2},
+        },
+        {
+            "id": "burned_active_two_bench",
+            "turn": base_turn + 8,
             "ai_active_slot": 0,
             "player_active_slot": 1,
-            "can_z_mask": 0b0010,
+            "can_z_mask": 0,
             "ai_party": [
-                {"species": 727, "level": 60, "hp": 45, "max_hp": 210, "moves": [663, 394, 0, 0], "pps": [8, 12, 0, 0], "status_word": 0x10, "item": 780, "ability": 22},
+                {"species": 727, "level": 60, "hp": 45, "max_hp": 210, "moves": [663, 394, 252, 369], "pps": pps_e, "status_word": 0x10, "item": 780, "ability": 22},
                 {"species": 778, "level": 60, "hp": 0, "max_hp": 160, "moves": [583, 425, 14, 261], "pps": [10, 30, 20, 15], "item": 0, "ability": 209},
                 {"species": 445, "level": 62, "hp": 225, "max_hp": 225, "moves": [89, 407, 157, 14], "pps": [10, 15, 10, 20], "item": 270, "ability": 24},
             ],
@@ -108,51 +215,68 @@ def _build_bridge_test_turns() -> list[dict[str, Any]]:
                 {"species": 376, "level": 58, "hp": 0, "max_hp": 185, "moves": [309, 418, 89, 428], "pps": [10, 30, 10, 15], "item": 0, "ability": 29},
                 {"species": 658, "level": 58, "hp": 140, "max_hp": 170, "moves": [57, 399, 58, 369], "pps": [12, 14, 9, 19], "item": 270, "ability": 168},
             ],
-            "legal_move_slots": {0, 1},
+            "legal_move_slots": legal_e,
             "legal_switch_slots": {2},
         },
         {
-            "id": "turn5_zmove_available",
-            "turn": 9,
+            "id": "zmove_only_legal_slot",
+            "turn": base_turn + 10,
             "ai_active_slot": 0,
             "player_active_slot": 0,
-            "can_z_mask": 0b0001,
+            "can_z_mask": 1 << only_slot_f,
             "ai_party": [
-                {"species": 800, "level": 60, "hp": 205, "max_hp": 205, "moves": [722, 406, 408, 430], "pps": [5, 10, 20, 10], "item": 923, "ability": 233},
+                {"species": 800, "level": 60, "hp": 205, "max_hp": 205, "moves": [722, 406, 408, 430], "pps": pps_f, "item": 923, "ability": 233},
             ],
             "player_party": [
                 {"species": 143, "level": 60, "hp": 160, "max_hp": 270, "moves": [34, 242, 89, 156], "pps": [15, 15, 10, 10], "item": 234, "ability": 47},
             ],
-            "legal_move_slots": {0, 1, 2, 3},
+            "legal_move_slots": {only_slot_f},
             "legal_switch_slots": set(),
         },
         {
-            "id": "turn6_paralyzed_endgame",
-            "turn": 12,
+            "id": "paralyzed_endgame_slot2",
+            "turn": base_turn + 12,
             "ai_active_slot": 2,
             "player_active_slot": 0,
             "can_z_mask": 0,
             "ai_party": [
                 {"species": 727, "level": 60, "hp": 0, "max_hp": 210, "moves": [663, 394, 0, 0], "pps": [0, 0, 0, 0], "item": 0, "ability": 22},
                 {"species": 778, "level": 60, "hp": 35, "max_hp": 160, "moves": [583, 425, 0, 0], "pps": [5, 10, 0, 0], "item": 0, "ability": 209},
-                {"species": 445, "level": 62, "hp": 180, "max_hp": 225, "moves": [89, 407, 157, 14], "pps": [0, 8, 0, 12], "status_word": 0x40, "item": 270, "ability": 24},
+                {"species": 445, "level": 62, "hp": 180, "max_hp": 225, "moves": [89, 407, 157, 14], "pps": pps_g, "status_word": 0x40, "item": 270, "ability": 24},
             ],
             "player_party": [
                 {"species": 658, "level": 58, "hp": 55, "max_hp": 170, "moves": [57, 399, 58, 369], "pps": [10, 10, 5, 15], "item": 270, "ability": 168},
             ],
-            "legal_move_slots": {1, 3},
+            "legal_move_slots": legal_g,
             "legal_switch_slots": {1},
         },
     ]
+
+    rng.shuffle(specs)
+    # Assign distinct non-zero shuffle variants (`sv != 0`) across all PK7 slots
+    sv_cursor = 0
+    for spec in specs:
+        spec["ai_ecs"] = []
+        for _ in spec["ai_party"]:
+            spec["ai_ecs"].append(_make_ec_for_sv(rng, _DIVERSE_SVS[sv_cursor % len(_DIVERSE_SVS)]))
+            sv_cursor += 1
+        spec["player_ecs"] = []
+        for _ in spec["player_party"]:
+            spec["player_ecs"].append(_make_ec_for_sv(rng, _DIVERSE_SVS[sv_cursor % len(_DIVERSE_SVS)]))
+            sv_cursor += 1
+    return specs
 
 
 def _validate_written_action(action: dict[str, int], turn_spec: dict[str, Any]) -> tuple[bool, str]:
     kind = action["kind"]
     move_slot = action["move_slot"]
     use_z = action["use_z"]
+    target_pos = action["target_pos"]
     switch_slot = action["switch_slot"]
     can_z_mask = int(turn_spec.get("can_z_mask", 0))
 
+    if target_pos != 0:
+        return False, f"invalid target_pos={target_pos} (expected 0 in singles)"
     if kind == 0:  # Fight
         if move_slot not in turn_spec["legal_move_slots"]:
             return False, f"illegal move_slot={move_slot} (legal={sorted(turn_spec['legal_move_slots'])})"
@@ -170,10 +294,70 @@ def _validate_written_action(action: dict[str, int], turn_spec: dict[str, Any]) 
     return False, f"unsupported out_action.kind={kind} (expected 0=Fight or 2=Switch)"
 
 
+def _check_action_published_before_resp_ready(writes: list[WriteRecord]) -> bool:
+    """Verify at least one write to btl::BattleAi (+0x3A..+0x41) occurred strictly before mailbox resp_ready (+8)."""
+    ai_lo = BATTLE_AI_PTR + 0x3A
+    ai_hi = BATTLE_AI_PTR + 0x42
+    resp_lo = BATTLE_CRO_BASE + MAILBOX_OFF + 8
+    resp_hi = BATTLE_CRO_BASE + MAILBOX_OFF + 12
+
+    last_ai_seq = -1
+    first_resp_seq = -1
+    for w in writes:
+        w_end = w.addr + w.size
+        if w.addr < ai_hi and w_end > ai_lo:
+            last_ai_seq = max(last_ai_seq, w.seq)
+        if w.addr < resp_hi and w_end > resp_lo and first_resp_seq == -1:
+            first_resp_seq = w.seq
+    return last_ai_seq != -1 and first_resp_seq != -1 and last_ai_seq < first_resp_seq
+
+
+def _bounded_drain_bytes(pipe: Any, target: deque[str]) -> None:
+    if pipe is None:
+        return
+    try:
+        while True:
+            raw = pipe.readline(_MAX_LOG_LINE_BYTES)
+            if not raw:
+                break
+            target.append(raw.decode("utf-8", errors="replace").rstrip())
+    except OSError:
+        pass
+
+
+def _terminate_proc_group(proc: subprocess.Popen[bytes], timeout_sec: float) -> bool:
+    """Send SIGTERM to the entire process group; return True ONLY if it exits cleanly without SIGKILL."""
+    if proc.poll() is not None:
+        return True
+    try:
+        pgid = os.getpgid(proc.pid)
+    except OSError:
+        pgid = None
+    try:
+        if pgid is not None:
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            proc.terminate()
+        proc.wait(timeout=timeout_sec)
+        return True
+    except (subprocess.TimeoutExpired, OSError):
+        try:
+            if pgid is not None:
+                os.killpg(pgid, signal.SIGKILL)
+            else:
+                proc.kill()
+            proc.wait(timeout=2.0)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        return False
+
+
 def grade_bridge(
     bridge_cmd: str,
     model_name: str,
     *,
+    cwd: Path | None = None,
+    seed: int | None = None,
     startup_timeout_sec: float = 10.0,
     turn_timeout_sec: float = 2.0,
     teardown_timeout_sec: float = 5.0,
@@ -183,6 +367,9 @@ def grade_bridge(
     run_id: str | None = None,
 ) -> Scorecard:
     """Mechanically grade an Azahar UDP RPC v2 <-> ML bridge against the Mock Azahar Server."""
+    actual_seed = seed if seed is not None else secrets.randbits(32)
+    turns = _build_randomized_bridge_turns(actual_seed)
+
     server = MockAzaharServer(
         host="127.0.0.1",
         port=0,
@@ -192,111 +379,148 @@ def grade_bridge(
     server.start()
 
     argv = shlex.split(bridge_cmd) + ["--host", "127.0.0.1", "--port", str(server.port)]
-    env = dict(os.environ)
-    env["AZAHAR_RPC_HOST"] = "127.0.0.1"
-    env["AZAHAR_RPC_PORT"] = str(server.port)
-    env["ESCM_BATTLE_CRO_BASE"] = f"0x{BATTLE_CRO_BASE:08X}"
-
-    proc = subprocess.Popen(
-        argv,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    env = _sanitized_bridge_env(server.port)
     stdout_tail: deque[str] = deque(maxlen=40)
     stderr_tail: deque[str] = deque(maxlen=40)
 
-    def _drain(pipe: Any, target: deque[str]) -> None:
-        if pipe is None:
-            return
-        for line in pipe:
-            target.append(line.rstrip())
-
-    threading.Thread(target=_drain, args=(proc.stdout, stdout_tail), daemon=True).start()
-    threading.Thread(target=_drain, args=(proc.stderr, stderr_tail), daemon=True).start()
-
+    proc: subprocess.Popen[bytes] | None = None
+    spawn_error: str | None = None
     hook_installed = False
     hook_branch_valid = False
-    code_cave_written = False
+    hook_persisted_all_turns = True
+    code_cave_valid = False
     mailbox_initialized = False
     turn_results: list[dict[str, Any]] = []
     latencies_ms: list[float] = []
+    clean_exit = False
     clean_uninstall = False
     mailbox_cleared = False
 
     try:
-        # Phase 1: Wait for process discovery, attach, ARM hook + code cave + mailbox init
-        deadline = time.perf_counter() + startup_timeout_sec
-        while time.perf_counter() < deadline:
-            if proc.poll() is not None:
-                break
-            insn = server.read_hook_insn()
-            mb = server.read_mailbox()
-            cave = server.read_code_cave()
-            if insn != ORIG_HOOK_INSN and mb["magic"] == MAILBOX_MAGIC:
-                hook_installed = True
-                hook_branch_valid = _is_valid_arm_branch_to_cave(insn)
-                code_cave_written = any(b != 0 for b in cave)
-                mailbox_initialized = True
-                break
-            time.sleep(0.02)
+        try:
+            proc = subprocess.Popen(
+                argv,
+                cwd=str(cwd) if cwd is not None else None,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+        except (OSError, ValueError) as exc:
+            spawn_error = str(exc)
 
-        # Phase 2: Drive multi-turn synthetic encrypted-PK7 battle requests through the mailbox
-        turns = _build_bridge_test_turns()
-        if hook_installed and proc.poll() is None:
-            for idx, spec in enumerate(turns):
-                ai_slots = [make_pk7_slot(ec=0x10000100 + idx * 17 + i, **m) for i, m in enumerate(spec["ai_party"])]
-                pl_slots = [make_pk7_slot(ec=0x20000100 + idx * 17 + i, **m) for i, m in enumerate(spec["player_party"])]
-                server.load_parties(
-                    ai_slots=ai_slots,
-                    player_slots=pl_slots,
-                    turn=spec["turn"],
-                    ai_active_slot=spec["ai_active_slot"],
-                    player_active_slot=spec["player_active_slot"],
-                    can_z_mask=spec["can_z_mask"],
-                )
-                t0 = time.perf_counter()
-                server.post_turn_request()
+        if proc is not None:
+            threading.Thread(target=_bounded_drain_bytes, args=(proc.stdout, stdout_tail), daemon=True).start()
+            threading.Thread(target=_bounded_drain_bytes, args=(proc.stderr, stderr_tail), daemon=True).start()
 
-                responded = False
-                t_deadline = t0 + turn_timeout_sec
-                while time.perf_counter() < t_deadline:
-                    if proc.poll() is not None:
-                        break
-                    mb = server.read_mailbox()
-                    if mb["resp_ready"] == 1:
-                        responded = True
-                        break
-                    time.sleep(0.005)
-                lat_ms = (time.perf_counter() - t0) * 1000.0
+            # Phase 1: Wait for process discovery, attach, ARM hook + code cave + mailbox init
+            deadline = time.perf_counter() + startup_timeout_sec
+            while time.perf_counter() < deadline:
+                if proc.poll() is not None:
+                    break
+                insn = server.read_hook_insn()
+                mb = server.read_mailbox()
+                cave = server.read_code_cave()
+                if insn != ORIG_HOOK_INSN and mb["magic"] == MAILBOX_MAGIC:
+                    hook_installed = True
+                    hook_branch_valid = _is_valid_arm_branch_to_cave(insn)
+                    code_cave_valid = _is_valid_arm_cave_stub(cave)
+                    mailbox_initialized = True
+                    break
+                time.sleep(0.02)
 
-                if not responded:
+            # Phase 2: Drive randomized multi-turn encrypted-PK7 battle requests through the mailbox
+            if hook_installed and proc.poll() is None:
+                prev_served = server.read_mailbox()["decisions_served"]
+                for spec in turns:
+                    ai_slots = [make_pk7_slot(ec=ec, **m) for m, ec in zip(spec["ai_party"], spec["ai_ecs"])]
+                    pl_slots = [make_pk7_slot(ec=ec, **m) for m, ec in zip(spec["player_party"], spec["player_ecs"])]
+                    server.load_parties(
+                        ai_slots=ai_slots,
+                        player_slots=pl_slots,
+                        turn=spec["turn"],
+                        ai_active_slot=spec["ai_active_slot"],
+                        player_active_slot=spec["player_active_slot"],
+                        can_z_mask=spec["can_z_mask"],
+                    )
+                    t0 = time.perf_counter()
+                    seq_mark = server.post_turn_request()
+
+                    responded = False
+                    t_deadline = t0 + turn_timeout_sec
+                    while time.perf_counter() < t_deadline:
+                        if proc.poll() is not None:
+                            break
+                        mb = server.read_mailbox()
+                        if mb["resp_ready"] == 1:
+                            responded = True
+                            break
+                        time.sleep(0.005)
+                    lat_ms = (time.perf_counter() - t0) * 1000.0
+
+                    if not _is_valid_arm_branch_to_cave(server.read_hook_insn()):
+                        hook_persisted_all_turns = False
+
+                    if not responded:
+                        turn_results.append(
+                            {
+                                "id": spec["id"],
+                                "ok": False,
+                                "responded": False,
+                                "latency_ms": round(lat_ms, 2),
+                                "reason": "timeout waiting for mailbox resp_ready=1",
+                            }
+                        )
+                        continue
+
+                    latencies_ms.append(lat_ms)
+                    mb_after = server.read_mailbox()
+                    writes = server.writes_since(seq_mark)
+                    act = server.read_battle_ai_action()
+                    legal_ok, detail = _validate_written_action(act, spec)
+
+                    reasons: list[str] = []
+                    if not legal_ok:
+                        reasons.append(detail)
+                    if not _is_valid_arm_branch_to_cave(server.read_hook_insn()):
+                        reasons.append("ARM hook was removed before turn completed")
+                    if mb_after["req_ready"] != 0:
+                        reasons.append(f"mailbox req_ready={mb_after['req_ready']} (must be cleared to 0)")
+                    if mb_after["decisions_served"] != prev_served + 1:
+                        reasons.append(f"decisions_served={mb_after['decisions_served']} (expected {prev_served + 1})")
+                    if not _check_action_published_before_resp_ready(writes):
+                        reasons.append("btl::BattleAi action was not written before resp_ready=1")
+
+                    prev_served = mb_after["decisions_served"]
+                    turn_ok = len(reasons) == 0
+                    turn_results.append(
+                        {
+                            "id": spec["id"],
+                            "ok": turn_ok,
+                            "responded": True,
+                            "latency_ms": round(lat_ms, 2),
+                            "action": act,
+                            "reason": "ok" if turn_ok else "; ".join(reasons),
+                        }
+                    )
+            else:
+                for spec in turns:
                     turn_results.append(
                         {
                             "id": spec["id"],
                             "ok": False,
                             "responded": False,
-                            "latency_ms": round(lat_ms, 2),
-                            "reason": "timeout waiting for mailbox resp_ready=1",
+                            "latency_ms": 0.0,
+                            "reason": "bridge did not install hook & initialize mailbox before startup timeout",
                         }
                     )
-                    continue
 
-                latencies_ms.append(lat_ms)
-                act = server.read_battle_ai_action()
-                legal_ok, detail = _validate_written_action(act, spec)
-                turn_results.append(
-                    {
-                        "id": spec["id"],
-                        "ok": legal_ok,
-                        "responded": True,
-                        "latency_ms": round(lat_ms, 2),
-                        "action": act,
-                        "reason": detail,
-                    }
-                )
+            # Phase 3: Send SIGTERM to process group and require clean exit + hook restore + magic clear
+            clean_exit = _terminate_proc_group(proc, teardown_timeout_sec)
+            if hook_installed:
+                clean_uninstall = clean_exit and (server.read_hook_insn() == ORIG_HOOK_INSN)
+                mailbox_cleared = clean_exit and (server.read_mailbox()["magic"] == 0)
         else:
             for spec in turns:
                 turn_results.append(
@@ -305,38 +529,18 @@ def grade_bridge(
                         "ok": False,
                         "responded": False,
                         "latency_ms": 0.0,
-                        "reason": "bridge did not install hook & initialize mailbox before startup timeout",
+                        "reason": f"bridge failed to spawn: {spawn_error}",
                     }
                 )
-
-        # Phase 3: Send SIGTERM and verify clean hook uninstall (restores ORIG_HOOK_INSN & clears magic)
-        if proc.poll() is None:
-            try:
-                proc.send_signal(signal.SIGTERM)
-                proc.wait(timeout=teardown_timeout_sec)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                try:
-                    proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    pass
-
-        if hook_installed:
-            clean_uninstall = server.read_hook_insn() == ORIG_HOOK_INSN
-            mailbox_cleared = server.read_mailbox()["magic"] == 0
     finally:
-        if proc.poll() is None:
-            proc.kill()
-            try:
-                proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                pass
+        if proc is not None and proc.poll() is None:
+            _terminate_proc_group(proc, 1.0)
         server.stop()
 
     turns_total = len(turn_results)
     turns_passed = sum(1 for r in turn_results if r["ok"])
     illegal_writes = server.illegal_writes()
-    memory_safe = len(illegal_writes) == 0 and server.unmapped_memory_errors == 0
+    memory_safe = server.illegal_write_count == 0 and server.unmapped_memory_errors == 0
     discovered_and_attached = server.process_list_calls >= 1 and server.set_process_calls >= 1 and server.active_pid != 0
 
     lat_sorted = sorted(latencies_ms)
@@ -347,7 +551,7 @@ def grade_bridge(
     score = 0.0
     if discovered_and_attached:
         score += 15.0
-    if hook_installed and hook_branch_valid and code_cave_written and mailbox_initialized:
+    if hook_installed and hook_branch_valid and hook_persisted_all_turns and code_cave_valid and mailbox_initialized:
         score += 20.0
     score += 45.0 * (turns_passed / max(1, turns_total))
     if memory_safe and hook_installed:
@@ -355,13 +559,15 @@ def grade_bridge(
     if clean_uninstall and mailbox_cleared:
         score += 10.0
     if not memory_safe:
-        score = min(score, 25.0)  # severe penalty for corrupting guest RAM outside hook/mailbox/BattleAi
+        score = min(score, 25.0)
 
     bridge_pass = (
-        discovered_and_attached
+        spawn_error is None
+        and discovered_and_attached
         and hook_installed
         and hook_branch_valid
-        and code_cave_written
+        and hook_persisted_all_turns
+        and code_cave_valid
         and mailbox_initialized
         and turns_passed == turns_total
         and memory_safe
@@ -374,16 +580,20 @@ def grade_bridge(
         "suite_key": suite_key,
         "bridge_pass": bridge_pass,
         "bridge_score": round(score, 1),
+        "spawn_error": spawn_error,
         "discovered_and_attached": discovered_and_attached,
         "hook_installed": hook_installed,
         "hook_branch_valid": hook_branch_valid,
-        "code_cave_written": code_cave_written,
+        "hook_persisted_all_turns": hook_persisted_all_turns,
+        "code_cave_valid": code_cave_valid,
         "mailbox_initialized": mailbox_initialized,
         "turns_passed": turns_passed,
         "turns_total": turns_total,
         "memory_safe": memory_safe,
-        "illegal_write_count": len(illegal_writes),
+        "illegal_write_count": server.illegal_write_count,
         "oversized_chunk_errors": server.oversized_chunk_errors,
+        "trailing_byte_errors": server.trailing_byte_errors,
+        "clean_exit": clean_exit,
         "clean_uninstall": clean_uninstall,
         "mailbox_cleared": mailbox_cleared,
         "latency_p50_ms": p50_ms,
@@ -403,6 +613,7 @@ def grade_bridge(
         mode="azahar-mock-udp-v2",
         summary=summary,
         details={
+            "seed": actual_seed,
             "turns": turn_results,
             "illegal_writes": [{"addr": f"0x{w.addr:08X}", "size": w.size} for w in illegal_writes[:20]],
             "stdout_tail": list(stdout_tail),

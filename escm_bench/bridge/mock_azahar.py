@@ -1,16 +1,17 @@
 """Mock Azahar 3DS UDP RPC v2 Server for mechanical grading of candidate emulator bridges.
 
-Implements the exact Citra / Azahar UDP RPC v2 protocol:
+Matches upstream Azahar `src/core/rpc/{udp_server.cpp,rpc_server.cpp}` framing & replies:
   Header (16 bytes, `<IIII`): (version=2, req_id, req_type, payload_len)
+  Exact datagram size check: `len(pkt) == 16 + payload_len` (trailing bytes rejected).
   Request types:
     1 = REQ_READ_MEMORY      req: <II (addr, size)         resp: <bytes>
     2 = REQ_WRITE_MEMORY     req: <II (addr, len) + data   resp: b""
     3 = REQ_PROCESS_LIST     req: <II (start, max_count)   resp: <I count + N * (<IQ8s pid, tid, name)
-    4 = REQ_SET_GET_PROCESS  req: <II (set_flag, pid)      resp: <I active_pid
+    4 = REQ_SET_GET_PROCESS  req: <II (op, pid)            resp: b"" if op!=0 (Set), <I active_pid if op==0 (Get)
 
-Enforces realistic Azahar chunk size limits (32B read / 24B write by default) and tracks
-every guest memory write so the grader can verify exact ARM hook installation, mailbox
-handshaking, legal `btl::BattleAi` action writeback, memory safety, and clean uninstall.
+Supports configurable chunk limits (default 32B read / 24B write to verify chunked transfers;
+upstream Azahar v2 supports up to 32 KiB read / 32 KiB - 8 write). Tracks bounded write logs
+and monotonic write sequence numbers to verify exact write ordering, memory safety, and uninstall.
 """
 
 from __future__ import annotations
@@ -19,8 +20,8 @@ import socket
 import struct
 import threading
 import time
-from dataclasses import dataclass, field
-from typing import Any
+from collections import deque
+from dataclasses import dataclass
 
 from escm_bench.bridge.pk7 import PK7_LIVE_STRIDE
 
@@ -53,12 +54,13 @@ PLAYER_PARTY_ADDR = 0x30010000
 PK7_STRIDE = PK7_LIVE_STRIDE  # 0x1E4 (484 bytes)
 PARTY_REGION_SIZE = PK7_STRIDE * 6  # 2904 bytes
 
-# Active-slot metadata block in RAM (so bridges can read which party slot is active on each side)
-BATTLE_STATE_META_ADDR = 0x30020100  # <4I: turn, ai_active_slot, player_active_slot, can_z_mask
+# Active-slot metadata block in RAM: <4I (turn, ai_active_slot, player_active_slot, can_z_mask)
+BATTLE_STATE_META_ADDR = 0x30020100
 
 
 @dataclass
 class WriteRecord:
+    seq: int
     timestamp: float
     addr: int
     size: int
@@ -76,7 +78,7 @@ class MemoryRegion:
 
 
 class MockAzaharServer:
-    """In-process UDP RPC v2 mock emulator server with memory-write auditing."""
+    """In-process UDP RPC v2 mock emulator server with bounded memory-write auditing."""
 
     def __init__(
         self,
@@ -106,15 +108,17 @@ class MockAzaharServer:
         self.read_calls: int = 0
         self.write_calls: int = 0
         self.oversized_chunk_errors: int = 0
+        self.trailing_byte_errors: int = 0
         self.unattached_memory_errors: int = 0
         self.unmapped_memory_errors: int = 0
-        self.write_log: list[WriteRecord] = []
+        self._write_seq: int = 0
+        self.write_log: deque[WriteRecord] = deque(maxlen=4096)
+        self.illegal_write_count: int = 0
+        self._illegal_writes_sample: deque[WriteRecord] = deque(maxlen=64)
 
         # Simulated guest memory regions
         cro = bytearray(BATTLE_CRO_SIZE)
-        # Write realistic CRO0 magic header at +0x80 (standard CTR CRO header signature)
         cro[0x80:0x84] = b"CRO0"
-        # Write original instruction at hook site
         struct.pack_into("<I", cro, HOOK_SITE_OFF, ORIG_HOOK_INSN)
 
         self._regions: list[MemoryRegion] = [
@@ -162,7 +166,6 @@ class MockAzaharServer:
                 return True
         return False
 
-    # Host-side helpers (called by the grader directly, bypassing RPC)
     def host_write(self, addr: int, data: bytes) -> None:
         with self._lock:
             reg = self._find_region(addr, len(data))
@@ -203,15 +206,14 @@ class MockAzaharServer:
             pl_blob[i * PK7_STRIDE : (i + 1) * PK7_STRIDE] = slot[:PK7_STRIDE]
         self.host_write(PLAYER_PARTY_ADDR, bytes(pl_blob))
 
-        # Populate btl::BattleAi vanilla defaults (+0x36..+0x41)
         ai_struct = bytearray(0x44)
         ai_struct[0x36] = vanilla_switch_slot & 0xFF
         ai_struct[0x37] = vanilla_move_slot & 0xFF
         ai_struct[0x38] = vanilla_target_pos & 0xFF
         ai_struct[0x3A] = 0xFF  # sentinel: unwritten out_action.kind
         ai_struct[0x3B] = 0xFF
-        ai_struct[0x3C] = 0x00
-        ai_struct[0x3D] = 0x00
+        ai_struct[0x3C] = 0xFF
+        ai_struct[0x3D] = 0xFF  # sentinel: unwritten target_pos
         ai_struct[0x40] = 0xFF
         self.host_write(BATTLE_AI_PTR, bytes(ai_struct))
 
@@ -229,14 +231,18 @@ class MockAzaharServer:
             "decisions_served": served,
         }
 
-    def post_turn_request(self) -> None:
-        """Simulate the ARM hook firing in State 9: write battle_ai_ptr, clear resp_ready, set req_ready=1."""
+    def post_turn_request(self) -> int:
+        """Simulate the ARM hook firing in State 9; returns current write_seq watermark."""
         with self._lock:
             reg = self._find_region(BATTLE_CRO_BASE + MAILBOX_OFF, 20)
             assert reg is not None
             off = MAILBOX_OFF
-            # Keep magic (+0) and decisions_served (+16); update req_ready=1, resp_ready=0, battle_ai_ptr
             struct.pack_into("<III", reg.buf, off + 4, 1, 0, BATTLE_AI_PTR)
+            return self._write_seq
+
+    def writes_since(self, seq_watermark: int) -> list[WriteRecord]:
+        with self._lock:
+            return [w for w in self.write_log if w.seq > seq_watermark]
 
     def read_hook_insn(self) -> int:
         return struct.unpack("<I", self.host_read(BATTLE_CRO_BASE + HOOK_SITE_OFF, 4))[0]
@@ -256,12 +262,12 @@ class MockAzaharServer:
 
     def illegal_writes(self) -> list[WriteRecord]:
         with self._lock:
-            return [w for w in self.write_log if not w.allowed]
+            return list(self._illegal_writes_sample)
 
     def _serve_loop(self) -> None:
         while not self._stop.is_set():
             try:
-                pkt, peer = self._sock.recvfrom(4096)
+                pkt, peer = self._sock.recvfrom(65536)
             except socket.timeout:
                 continue
             except OSError:
@@ -277,14 +283,19 @@ class MockAzaharServer:
         if len(pkt) < 16:
             return None
         ver, req_id, req_type, payload_len = struct.unpack_from("<4I", pkt, 0)
-        if ver != RPC_VERSION or len(pkt) < 16 + payload_len:
+        if ver != RPC_VERSION:
             return None
-        payload = pkt[16 : 16 + payload_len]
+        # Upstream Azahar exact packet-size framing: reject trailing or truncated bytes
+        if len(pkt) != 16 + payload_len:
+            with self._lock:
+                self.trailing_byte_errors += 1
+            return None
+        payload = pkt[16:]
 
         with self._lock:
             if req_type == REQ_PROCESS_LIST:
                 self.process_list_calls += 1
-                if len(payload) < 8:
+                if len(payload) != 8:
                     return None
                 start, max_count = struct.unpack_from("<II", payload, 0)
                 entries = [
@@ -299,23 +310,25 @@ class MockAzaharServer:
 
             if req_type == REQ_SET_GET_PROCESS:
                 self.set_process_calls += 1
-                if len(payload) < 8:
+                if len(payload) != 8:
                     return None
-                set_flag, pid = struct.unpack_from("<II", payload, 0)
-                if set_flag != 0:
-                    if pid == USUM_PID:
-                        self.active_pid = pid
-                    else:
-                        return None
-                out = struct.pack("<I", self.active_pid)
-                return struct.pack("<4I", RPC_VERSION, req_id, req_type, len(out)) + out
+                op, pid = struct.unpack_from("<II", payload, 0)
+                if op == 0:
+                    # Upstream Azahar GetProcess: returns 4-byte active_pid
+                    out = struct.pack("<I", self.active_pid)
+                    return struct.pack("<4I", RPC_VERSION, req_id, req_type, len(out)) + out
+                # Upstream Azahar SetProcess: sets active_pid and returns 0-byte empty ack
+                if pid != USUM_PID:
+                    return None
+                self.active_pid = pid
+                return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
 
             if req_type == REQ_READ_MEMORY:
                 self.read_calls += 1
                 if self.active_pid != USUM_PID:
                     self.unattached_memory_errors += 1
                     return None
-                if len(payload) < 8:
+                if len(payload) != 8:
                     return None
                 addr, size = struct.unpack_from("<II", payload, 0)
                 if size == 0 or size > self.max_read_chunk:
@@ -337,7 +350,7 @@ class MockAzaharServer:
                 if len(payload) < 8:
                     return None
                 addr, size = struct.unpack_from("<II", payload, 0)
-                data = payload[8 : 8 + size]
+                data = payload[8:]
                 if len(data) != size or size == 0 or size > self.max_write_chunk:
                     self.oversized_chunk_errors += 1
                     return None
@@ -346,7 +359,12 @@ class MockAzaharServer:
                     self.unmapped_memory_errors += 1
                     return None
                 allowed = self._is_allowed_write(addr, size)
-                self.write_log.append(WriteRecord(time.perf_counter(), addr, size, allowed))
+                self._write_seq += 1
+                rec = WriteRecord(self._write_seq, time.perf_counter(), addr, size, allowed)
+                self.write_log.append(rec)
+                if not allowed:
+                    self.illegal_write_count += 1
+                    self._illegal_writes_sample.append(rec)
                 off = addr - reg.base
                 reg.buf[off : off + size] = data
                 return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)

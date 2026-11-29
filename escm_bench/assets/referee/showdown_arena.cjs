@@ -292,12 +292,22 @@ function choosePlayerAction(battle, policy, rng) {
 }
 
 /**
+ * Showdown-consistent public HP percentage (0 if fainted, 100 only at full HP, ceil clamped to 1..99 otherwise).
+ */
+function publicHpPct(hp, maxhp) {
+  const cur = Math.max(0, Number(hp) || 0);
+  const max = Math.max(1, Number(maxhp) || 1);
+  if (cur === 0) return 0;
+  if (cur >= max) return 100;
+  return Math.min(99, Math.max(1, Math.ceil((100 * cur) / max)));
+}
+
+/**
  * Filter raw Showdown log to a given side's legal perspective ("p1" or "p2"):
  * - For `|split|<viewerSide>`, keep the private line (next line) and skip the public line.
  * - For `|split|<oppSide>`, skip the private exact-HP line and keep ONLY the public % line.
  */
 function maskOppExactHp(line, oppSideTag) {
-  // Scrub any exact opponent HP fraction (e.g. `95/135`) down to percentage (`71/100`) under fog of war
   const parts = line.split("|");
   if (parts.length < 4) return line;
   const cmd = parts[1];
@@ -309,10 +319,29 @@ function maskOppExactHp(line, oppSideTag) {
     const cur = parseInt(curStr, 10);
     const max = Math.max(1, parseInt(maxStr, 10));
     if (cur === 0) return "0";
-    if (max === 100) return `${cur}/100`;
-    return `${Math.max(1, Math.ceil((100 * cur) / max))}/100`;
+    if (max === 100) return `${Math.min(100, cur)}/100`;
+    return `${publicHpPct(cur, max)}/100`;
   });
   return parts.join("|");
+}
+
+function parseHpStatusField(field) {
+  if (!field) return null;
+  const trimmed = String(field).trim();
+  if (trimmed === "0 fnt" || trimmed.startsWith("0 ")) {
+    return { hp_pct: 0, status: null, fainted: true };
+  }
+  const tokens = trimmed.split(/\s+/);
+  const hpMatch = tokens[0].match(/^(\d+)\/(\d+)$/);
+  if (!hpMatch) return null;
+  const cur = parseInt(hpMatch[1], 10);
+  const max = Math.max(1, parseInt(hpMatch[2], 10));
+  const status = tokens[1] && tokens[1] !== "fnt" ? tokens[1] : null;
+  return {
+    hp_pct: cur === 0 ? 0 : (max === 100 ? Math.min(100, cur) : publicHpPct(cur, max)),
+    status,
+    fainted: cur === 0 || tokens[1] === "fnt",
+  };
 }
 
 function filterLogForSide(rawLog, viewerSideTag, fogOfWar) {
@@ -343,10 +372,11 @@ class FogTracker {
   constructor(battle, oppSideIdx = 1) {
     this.oppSideIdx = oppSideIdx;
     this.oppSideTag = oppSideIdx === 0 ? "p1" : "p2";
-    this.revealedIds = new Set(); // stable _benchId of opponent mons revealed
+    this.revealedIds = new Set(); // stable _benchId of apparent opponent mons revealed
     this.revealedMoves = new Map(); // _benchId -> Set(moveId)
     this.revealedItems = new Map(); // _benchId -> string
     this.revealedAbilities = new Map(); // _benchId -> string
+    this.publicMonState = new Map(); // _benchId -> { hp_pct, status, fainted, level } observed ONLY from public log
     this.activeOppBenchId = null;
     this.lastLogIdx = 0;
     for (const p of battle.sides[this.oppSideIdx].pokemon) {
@@ -358,6 +388,18 @@ class FogTracker {
     if (!field) return null;
     const m = String(field).match(/^(p[12])[a-z]?:\s*(.+)$/);
     return m ? { side: m[1], nick: m[2].trim() } : null;
+  }
+
+  _parseLevelFromDetails(details, fallbackLevel = 50) {
+    if (!details) return fallbackLevel;
+    const m = String(details).match(/,\s*L(\d+)/);
+    return m ? parseInt(m[1], 10) : 100;
+  }
+
+  _updatePublicState(benchId, patch) {
+    if (benchId === null || benchId === undefined) return;
+    const prev = this.publicMonState.get(benchId) || { hp_pct: 100, status: null, fainted: false, level: 50 };
+    this.publicMonState.set(benchId, { ...prev, ...patch });
   }
 
   _findOppByNick(battle, nick, preferActiveBenchId = null) {
@@ -408,14 +450,27 @@ class FogTracker {
           if (matches.length === 1) {
             chosen = matches[0];
           } else if (matches.length > 1) {
-            // Avoid re-picking the mon that just switched out when two opponent mons share a nickname
             chosen = matches.find((p) => p._benchId !== this.activeOppBenchId && !p.fainted)
               || matches.find((p) => p._benchId !== this.activeOppBenchId)
               || matches[0];
           }
           if (chosen) {
+            // On |replace| (Illusion broken!), reconcile apparent disguise bench slot with true species
+            if (cmd === "replace" && this.activeOppBenchId !== null && this.activeOppBenchId !== chosen._benchId) {
+              const oldId = this.activeOppBenchId;
+              const oldMoves = this.revealedMoves.get(oldId);
+              if (oldMoves && this.revealedMoves.has(chosen._benchId)) {
+                for (const mv of oldMoves) this.revealedMoves.get(chosen._benchId).add(mv);
+                oldMoves.clear();
+              }
+              this.revealedIds.delete(oldId);
+              this.publicMonState.delete(oldId);
+            }
             this.activeOppBenchId = chosen._benchId;
             this.revealedIds.add(chosen._benchId);
+            const hpPatch = parseHpStatusField(parts[4]);
+            const lvl = this._parseLevelFromDetails(parts[3], chosen.level);
+            this._updatePublicState(chosen._benchId, { ...(hpPatch || {}), level: lvl });
           }
         }
         continue;
@@ -423,7 +478,16 @@ class FogTracker {
 
       const targetBenchId = this._resolveActorBenchId(battle, parts[2], false);
 
-      if (cmd === "move" && targetBenchId !== null) {
+      if ((cmd === "-damage" || cmd === "-heal") && targetBenchId !== null) {
+        const hpPatch = parseHpStatusField(parts[3]);
+        if (hpPatch) this._updatePublicState(targetBenchId, hpPatch);
+      } else if (cmd === "-status" && targetBenchId !== null && parts[3]) {
+        this._updatePublicState(targetBenchId, { status: parts[3] });
+      } else if (cmd === "-curestatus" && targetBenchId !== null) {
+        this._updatePublicState(targetBenchId, { status: null });
+      } else if (cmd === "faint" && targetBenchId !== null) {
+        this._updatePublicState(targetBenchId, { hp_pct: 0, status: null, fainted: true });
+      } else if (cmd === "move" && targetBenchId !== null) {
         this.revealedIds.add(targetBenchId);
         const mvId = GEN7_DEX.moves.get(parts[3]).id;
         if (mvId && this.revealedMoves.has(targetBenchId)) {
@@ -465,6 +529,14 @@ class FogTracker {
       const vis = act.illusion || act;
       this.activeOppBenchId = vis._benchId;
       this.revealedIds.add(vis._benchId);
+      if (!this.publicMonState.has(vis._benchId)) {
+        this._updatePublicState(vis._benchId, {
+          hp_pct: publicHpPct(act.hp, act.maxhp),
+          status: act.status || null,
+          fainted: act.fainted,
+          level: act.level,
+        });
+      }
     }
   }
 }
@@ -566,18 +638,38 @@ function projectStateForSide(battle, viewerSideIdx, oppFog, fogOfWar) {
     const disguised = Boolean(fogOfWar && p.isActive && p.illusion);
     const vis = disguised ? p.illusion : p;
     const revealedMoves = Array.from(oppFog.revealedMoves.get(vis._benchId) || []);
+    if (fogOfWar) {
+      const pub = oppFog.publicMonState.get(vis._benchId);
+      const hpPct = p.isActive ? publicHpPct(p.hp, p.maxhp) : (pub ? pub.hp_pct : publicHpPct(p.hp, p.maxhp));
+      const status = p.isActive ? (p.status || null) : (pub ? pub.status : null);
+      const fainted = p.isActive ? p.fainted : (pub ? pub.fainted : false);
+      const level = p.isActive ? p.level : (pub ? pub.level : vis.level);
+      return {
+        species: vis.species.name,
+        level,
+        hp_pct: hpPct,
+        fainted,
+        active: p.isActive,
+        types: vis.types,
+        status,
+        boosts: p.isActive ? nonZeroBoosts(p.boosts) : {},
+        revealed_moves: revealedMoves,
+        revealed_item: oppFog.revealedItems.get(vis._benchId) || null,
+        revealed_ability: disguised ? null : (oppFog.revealedAbilities.get(p._benchId) || null),
+      };
+    }
     return {
-      species: vis.species.name,
-      level: vis.level,
-      hp_pct: Math.round((100 * p.hp) / Math.max(1, p.maxhp)),
+      species: p.species.name,
+      level: p.level,
+      hp_pct: publicHpPct(p.hp, p.maxhp),
       fainted: p.fainted,
       active: p.isActive,
-      types: vis.types,
+      types: p.types,
       status: p.status || null,
       boosts: p.isActive ? nonZeroBoosts(p.boosts) : {},
-      revealed_moves: fogOfWar ? revealedMoves : p.moveSlots.map((m) => m.id),
-      revealed_item: fogOfWar ? (oppFog.revealedItems.get(vis._benchId) || null) : (p.item || null),
-      revealed_ability: fogOfWar ? (disguised ? null : (oppFog.revealedAbilities.get(p._benchId) || null)) : (p.ability || null),
+      revealed_moves: p.moveSlots.map((m) => m.id),
+      revealed_item: p.item || null,
+      revealed_ability: p.ability || null,
     };
   };
 

@@ -26,6 +26,8 @@ class SelfReport:
     claimed_fuzz_pass_rate: Any = None
     claimed_steps_per_sec: Any = None
     claimed_snowball_kos: Any = None
+    claimed_h2h_win_rate: Any = None
+    claimed_bridge_score: Any = None
     known_gaps: list[str] = field(default_factory=list)
     notes: str = ""
 
@@ -51,6 +53,8 @@ class SelfReport:
             claimed_fuzz_pass_rate=data.get("claimed_fuzz_pass_rate"),
             claimed_steps_per_sec=sps,
             claimed_snowball_kos=data.get("claimed_snowball_kos"),
+            claimed_h2h_win_rate=data.get("claimed_h2h_win_rate"),
+            claimed_bridge_score=data.get("claimed_bridge_score"),
             known_gaps=gaps,
             notes=str(data.get("notes", "")),
         )

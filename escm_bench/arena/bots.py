@@ -9,6 +9,7 @@ import queue
 import random
 import re
 import shlex
+import signal
 import subprocess
 import threading
 import time
@@ -377,43 +378,93 @@ def timed_write_line(proc: subprocess.Popen[str], line: str, timeout_sec: float)
     return True
 
 
+def _sanitized_bot_env() -> dict[str, str]:
+    """Minimal allowlisted environment for candidate bot subprocesses (strips host secrets/API keys)."""
+    return {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": "/tmp",
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONNOUSERSITE": "1",
+    }
+
+
 class SubprocessBot(TrainerBot):
     """Runs an external bot command speaking `decide-bot/1` over JSON lines.
 
     Enforces a single end-to-end `timeout_sec` deadline across both stdin write and stdout read,
-    and drains stderr so a hung or noisy worker cannot deadlock the suite.
+    isolates process group (`start_new_session=True`), strips host secrets from env, bounds stdout
+    queue/line length, and handles spawn errors cleanly without crashing the suite.
     """
 
     mode = "bot-cmd"
 
-    def __init__(self, command: str, name: str | None = None, timeout_sec: float = 15.0) -> None:
+    def __init__(
+        self,
+        command: str,
+        name: str | None = None,
+        timeout_sec: float = 15.0,
+        *,
+        cwd: str | os.PathLike[str] | None = None,
+        inherit_env: bool = False,
+    ) -> None:
         self.argv = shlex.split(command)
-        self.name = name or f"cmd:{self.argv[0]}"
+        self.name = name or (f"cmd:{self.argv[0]}" if self.argv else "cmd:empty")
         self.timeout_sec = timeout_sec
+        self.cwd = str(cwd) if cwd is not None else None
+        self.inherit_env = inherit_env
         self._proc: subprocess.Popen[str] | None = None
-        self._out_q: queue.Queue[str | None] = queue.Queue()
+        self._out_q: queue.Queue[str | None] = queue.Queue(maxsize=64)
+        self._spawn_error: str | None = None
         self._start_proc()
 
     def _start_proc(self) -> None:
-        self._out_q = queue.Queue()
-        self._proc = subprocess.Popen(
-            self.argv,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            bufsize=1,
-        )
+        self._out_q = queue.Queue(maxsize=64)
+        self._spawn_error = None
+        if not self.argv:
+            self._spawn_error = "empty bot command"
+            self._proc = None
+            return
+        try:
+            self._proc = subprocess.Popen(
+                self.argv,
+                cwd=self.cwd,
+                env=None if self.inherit_env else _sanitized_bot_env(),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                start_new_session=True,
+            )
+        except (OSError, ValueError) as exc:
+            self._spawn_error = str(exc)
+            self._proc = None
+            return
         proc = self._proc
         q = self._out_q
 
         def _reader() -> None:
             assert proc.stdout is not None
             try:
-                for line in proc.stdout:
-                    q.put(line)
+                while True:
+                    line = proc.stdout.readline(65536)
+                    if not line:
+                        break
+                    try:
+                        q.put(line, timeout=2.0)
+                    except queue.Full:
+                        break
+            except OSError:
+                pass
             finally:
-                q.put(None)
+                try:
+                    q.put_nowait(None)
+                except queue.Full:
+                    pass
 
         threading.Thread(target=_reader, daemon=True).start()
 
@@ -421,7 +472,14 @@ class SubprocessBot(TrainerBot):
         if self._proc is None:
             return
         if self._proc.poll() is None:
-            self._proc.kill()
+            try:
+                pgid = os.getpgid(self._proc.pid)
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                try:
+                    self._proc.kill()
+                except OSError:
+                    pass
             try:
                 self._proc.wait(timeout=1.5)
             except subprocess.TimeoutExpired:
@@ -437,7 +495,15 @@ class SubprocessBot(TrainerBot):
         if self._proc is None or self._proc.poll() is not None:
             self._start_proc()
 
-        assert self._proc is not None
+        if self._proc is None:
+            return BotDecision(
+                action_id=fallback_id,
+                valid=False,
+                parse_error=True,
+                latency_ms=(time.perf_counter() - t0) * 1000,
+                reason=f"bot spawn error: {self._spawn_error}",
+            )
+
         req_line = json.dumps({"protocol": BOT_PROTOCOL, "state": state, "legal_actions": legal_actions}, separators=(",", ":")) + "\n"
         try:
             wrote = timed_write_line(self._proc, req_line, max(0.001, deadline - time.perf_counter()))

@@ -30,13 +30,14 @@ docker build -f escm_bench/assets/docker/Dockerfile.grade -t escm-bench-grade:la
 .venv/bin/escm-bench sandbox --run-id opus-full-1 --track full_build --model opus-5-5
 
 # 2. Grade the coding model's complete workspace submission head-to-head against our own `escm` model!
+#    (Run inside a disposable VM/container and pass --unsafe-host-exec when executing candidate bots/bridges on host)
 .venv/bin/escm-bench grade-submission \
   --workspace ./sandboxes/opus-full-1/workspace \
   --model opus-5-5 \
   --baseline-cmd "/path/to/our_escm_decide_bot" \
   --baseline-name "escm-ours" \
   --engine "docker:escm-bench-grade:latest::./sandboxes/opus-full-1/workspace/target/release::/candidate/escm_diff_oracle" \
-  --fuzz 50 --perf-repeats 5 --h2h-seeds 3
+  --fuzz 50 --perf-repeats 5 --h2h-seeds 3 --unsafe-host-exec
 
 # 3. Render suite-grouped Markdown + dark-mode HTML leaderboard
 .venv/bin/escm-bench leaderboard --html results/leaderboard.html

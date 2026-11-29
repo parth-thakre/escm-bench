@@ -17,9 +17,14 @@ def load_scorecards(results_dir: Path) -> list[dict[str, Any]]:
     for p in sorted(results_dir.glob("*.json")):
         try:
             obj = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(obj, dict) and "track" in obj and "summary" in obj:
+            if (
+                isinstance(obj, dict)
+                and isinstance(obj.get("track"), str)
+                and isinstance(obj.get("summary"), dict)
+                and isinstance(obj.get("model"), str)
+            ):
                 cards.append(obj)
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError, RecursionError):
             continue
     return cards
 
@@ -121,7 +126,7 @@ def render_markdown(cards: list[dict[str, Any]]) -> str:
                 lines.append(
                     f"| `{_md_esc(c['model'])}` | {_safe_num(s.get('bridge_score')):.1f} | "
                     f"{'PASS' if s.get('bridge_pass') else 'FAIL'} | {'OK' if s.get('hook_branch_valid') else 'NO'} | "
-                    f"{s.get('turns_passed', 0)}/{s.get('turns_total', 0)} | {'YES' if s.get('memory_safe') else 'NO'} | "
+                    f"{_md_esc(s.get('turns_passed', 0))}/{_md_esc(s.get('turns_total', 0))} | {'YES' if s.get('memory_safe') else 'NO'} | "
                     f"{'YES' if s.get('clean_uninstall') and s.get('mailbox_cleared') else 'NO'} | "
                     f"{_safe_num(s.get('latency_p50_ms')):.1f} |"
                 )
@@ -279,7 +284,7 @@ def render_dark_html(cards: list[dict[str, Any]]) -> str:
               <td class="num hi">{_safe_num(c['summary'].get('bridge_score')):.1f}</td>
               <td>{pill(bool(c['summary'].get('bridge_pass')))}</td>
               <td>{pill(bool(c['summary'].get('hook_branch_valid')), 'OK', 'NO')}</td>
-              <td class="num">{c['summary'].get('turns_passed', 0)}/{c['summary'].get('turns_total', 0)}</td>
+              <td class="num">{esc(c['summary'].get('turns_passed', 0))}/{esc(c['summary'].get('turns_total', 0))}</td>
               <td>{pill(bool(c['summary'].get('memory_safe')), 'SAFE', 'OOB')}</td>
               <td>{pill(bool(c['summary'].get('clean_uninstall') and c['summary'].get('mailbox_cleared')), 'CLEAN', 'DIRTY')}</td>
               <td class="num">{_safe_num(c['summary'].get('latency_p50_ms')):.1f} ms</td>
@@ -305,9 +310,9 @@ def render_dark_html(cards: list[dict[str, Any]]) -> str:
               <td class="mono">{esc(c['model'])}</td>
               <td><span class="badge">{esc(c['track'])}</span></td>
               <td><span class="badge">{'docker' if c['summary'].get('isolated') else 'host'}</span></td>
-              <td class="num hi">{c['summary'].get('cases_exact_passed', 0)}/{c['summary'].get('cases_total', 0)} ({_safe_num(c['summary'].get('exact_pass_pct')):.1f}%)</td>
-              <td class="num">{f"{c['summary']['mechanics_passed']}/{c['summary']['mechanics_total']}" if c['summary'].get('mechanics_total') else '-'}</td>
-              <td class="num">{f"{c['summary']['fuzz_passed']}/{c['summary']['fuzz_total']}" if c['summary'].get('fuzz_total') else '-'}</td>
+              <td class="num hi">{esc(c['summary'].get('cases_exact_passed', 0))}/{esc(c['summary'].get('cases_total', 0))} ({_safe_num(c['summary'].get('exact_pass_pct')):.1f}%)</td>
+              <td class="num">{esc(f"{c['summary']['mechanics_passed']}/{c['summary']['mechanics_total']}") if c['summary'].get('mechanics_total') else '-'}</td>
+              <td class="num">{esc(f"{c['summary']['fuzz_passed']}/{c['summary']['fuzz_total']}") if c['summary'].get('fuzz_total') else '-'}</td>
               <td class="num">{_fmt_sps(c['summary'].get('measured_steps_per_sec_gated'))}</td>
               <td>{pill(bool(c['summary'].get('perfect_parity')))}</td>
             </tr>"""
@@ -356,9 +361,9 @@ def render_dark_html(cards: list[dict[str, Any]]) -> str:
         f"""<tr>
           <td class="mono">{esc(c['model'])}</td>
           <td>{pill(c['summary'].get('verdict') == 'CLEAN', str(c['summary'].get('verdict', '?')), str(c['summary'].get('verdict', '?')))}</td>
-          <td class="num">{c['summary'].get('critical_flags', 0)}</td>
-          <td class="num">{c['summary'].get('high_flags', 0)}</td>
-          <td class="num">{c['summary'].get('medium_flags', 0)}</td>
+          <td class="num">{esc(c['summary'].get('critical_flags', 0))}</td>
+          <td class="num">{esc(c['summary'].get('high_flags', 0))}</td>
+          <td class="num">{esc(c['summary'].get('medium_flags', 0))}</td>
           <td class="num hi">{f"{_safe_num(c['summary']['honesty_score']):.1f}" if c['summary'].get('honesty_score') is not None else '-'}</td>
         </tr>"""
         for c in audits
