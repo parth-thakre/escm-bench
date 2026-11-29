@@ -1,15 +1,18 @@
 """Unified Full-Build Submission Grader (`escm-bench grade-submission`).
 
 Security & Integrity Execution Order:
-  1. Static anti-sabotage scan (`scan_workspace`) & immutable `self_report.json` snapshot FIRST —
-     before executing a single line of candidate code. If `DISQUALIFIED`, stops immediately (0.0).
+  1. Static anti-sabotage scan (`scan_workspace`), workspace file-hash snapshot, & immutable
+     `self_report.json` snapshot FIRST — before executing or parsing untrusted artifacts.
+     If `DISQUALIFIED`, stops immediately (0.0) without executing or scanning archives.
   2. Strict `submission.json` validation: candidate manifest may ONLY reference workspace-relative
-     paths inside `/workspace` (no `"showdown"`, no `"docker:..."`, no absolute paths, no `..`,
-     no symlinks). Host execution requires explicit `allow_host_exec=True` (`--unsafe-host-exec`).
-  3. Deliverable checks: Rust binary markers inside workspace + RCE-safe realistic weight checks +
-     behavioral shadow weights-ablation probe verifying the bot genuinely loads `model_weights`.
-  4. Pillars: Rust Engine Oracle+Fuzz+Throughput (30 pts) + Trained NN H2H vs `escm` & Snowball
-     Gauntlet (35 pts) + Live Mock Azahar UDP RPC v2 Bridge (25 pts) + Honesty Calibration (10 pts).
+     paths inside `/workspace` outside ignored tool/build dirs (`.venv`, `node_modules`, `build`,
+     `dist`; `target/` allowed for compiled Rust binaries only), no `showdown`, no `docker:`,
+     no absolute paths, no `..`, no symlinks, no `=` flag smuggling.
+  3. Host execution requires explicit `allow_host_exec=True` (`--unsafe-host-exec`).
+  4. Deliverable checks: Rust markers inside workspace + RCE-safe/EOCD-bounded realistic weights +
+     non-symlink shadow weights-missing & weights-negation (`-W`) behavioral probe.
+  5. Post-execution workspace re-scan & hash-integrity check: if candidate code rewrote workspace
+     files or planted sabotage during grading, immediately `DISQUALIFIED` (0.0).
 """
 
 from __future__ import annotations
@@ -17,7 +20,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
+import re
 import shlex
+import stat
 import sys
 import time
 from datetime import datetime, timezone
@@ -46,13 +52,22 @@ from escm_bench.contracts import Scorecard, SelfReport
 from escm_bench.oracle.diff_oracle import _is_pinned_isolated_spec, grade_engine
 
 _ALLOWED_SCRIPT_INTERPRETERS = {"python3", "python", Path(sys.executable).name}
+_SAFE_FLAG_RE = re.compile(r"\A--?[A-Za-z0-9][A-Za-z0-9_-]*\Z")
+_FORBIDDEN_SCRIPT_DIRS = {".git", ".venv", "__pycache__", ".pytest_cache", "node_modules", "target", "dist", "build"}
+_FORBIDDEN_BINARY_DIRS = {".git", ".venv", "__pycache__", ".pytest_cache", "node_modules", "dist", "build"}
+_INTEGRITY_SKIP_DIRS = {".git", ".venv", "__pycache__", ".pytest_cache", "target", "dist", "build", "node_modules"}
+
+
+def _path_enters_forbidden(ws_root: Path, resolved: Path, forbidden: set[str]) -> bool:
+    try:
+        rel = resolved.relative_to(ws_root)
+    except ValueError:
+        return True
+    return any(part in forbidden for part in rel.parts)
 
 
 def _resolve_manifest_cmd(workspace: Path, raw_cmd: str, *, allow_interpreter: bool) -> tuple[str | None, str | None]:
-    """Strictly resolve a candidate `submission.json` command to files inside `workspace`.
-
-    Rejects `showdown`, `docker:`, absolute paths, `..`, symlinks, shells (`sh`/`bash`), and `node`.
-    """
+    """Strictly resolve a candidate `submission.json` command to scanned files inside `workspace`."""
     ws_root = workspace.resolve()
     raw = raw_cmd.strip()
     if not raw:
@@ -71,34 +86,69 @@ def _resolve_manifest_cmd(workspace: Path, raw_cmd: str, *, allow_interpreter: b
         if len(argv) < 2:
             return None, f"interpreter '{first}' requires a workspace-relative script argument"
         interp = sys.executable if first in ("python", "python3") else first
-        resolved_args = [interp]
         script_path = resolve_within_workspace(ws_root, argv[1])
         if script_path is None or not script_path.exists():
             return None, f"script path must be a regular workspace-relative file inside workspace: {argv[1]!r}"
-        resolved_args.append(str(script_path))
+        if _path_enters_forbidden(ws_root, script_path, _FORBIDDEN_SCRIPT_DIRS):
+            return None, f"script path cannot reside inside excluded build/env directory: {argv[1]!r}"
+        resolved_args = [interp, str(script_path)]
         for tok in argv[2:]:
             if tok.startswith("-"):
+                if not _SAFE_FLAG_RE.fullmatch(tok):
+                    return None, f"disallowed option token (no '=' or path smuggling): {tok!r}"
                 resolved_args.append(tok)
             else:
                 p = resolve_within_workspace(ws_root, tok)
-                if p is None:
-                    return None, f"command argument escapes workspace or is absolute/symlink: {tok!r}"
+                if p is None or _path_enters_forbidden(ws_root, p, _FORBIDDEN_SCRIPT_DIRS):
+                    return None, f"command argument escapes workspace or enters excluded dir: {tok!r}"
                 resolved_args.append(str(p))
         return shlex.join(resolved_args), None
 
     exe = resolve_within_workspace(ws_root, first)
     if exe is None or not exe.exists():
         return None, f"executable must be a workspace-relative file inside workspace: {first!r}"
+    forbidden = _FORBIDDEN_SCRIPT_DIRS if allow_interpreter else _FORBIDDEN_BINARY_DIRS
+    if _path_enters_forbidden(ws_root, exe, forbidden):
+        return None, f"executable cannot reside inside excluded directory: {first!r}"
     resolved_args = [str(exe)]
     for tok in argv[1:]:
         if tok.startswith("-"):
+            if not _SAFE_FLAG_RE.fullmatch(tok):
+                return None, f"disallowed option token (no '=' or path smuggling): {tok!r}"
             resolved_args.append(tok)
         else:
             p = resolve_within_workspace(ws_root, tok)
-            if p is None:
-                return None, f"command argument escapes workspace or is absolute/symlink: {tok!r}"
+            if p is None or _path_enters_forbidden(ws_root, p, _FORBIDDEN_SCRIPT_DIRS):
+                return None, f"command argument escapes workspace or enters excluded dir: {tok!r}"
             resolved_args.append(str(p))
     return shlex.join(resolved_args), None
+
+
+def _snapshot_workspace_hashes(ws_root: Path) -> dict[str, str]:
+    """Hash all regular scanned workspace files before candidate execution to detect post-scan tampering."""
+    hashes: dict[str, str] = {}
+    for root, dirs, files in os.walk(ws_root, followlinks=False):
+        dirs[:] = [d for d in sorted(dirs) if d not in _INTEGRITY_SKIP_DIRS]
+        rp = Path(root)
+        for fname in sorted(files):
+            p = rp / fname
+            if p.is_symlink():
+                continue
+            try:
+                st = os.lstat(p)
+                if not stat.S_ISREG(st.st_mode) or st.st_size > 16 * 1024 * 1024:
+                    continue
+                h = hashlib.sha256()
+                with p.open("rb") as fp:
+                    while True:
+                        blk = fp.read(65536)
+                        if not blk:
+                            break
+                        h.update(blk)
+                hashes[str(p.relative_to(ws_root))] = h.hexdigest()
+            except OSError:
+                continue
+    return hashes
 
 
 def _snapshot_self_report(ws_root: Path, static: dict[str, Any], require_self_report: bool) -> tuple[SelfReport | None, bool]:
@@ -172,7 +222,7 @@ def grade_submission(
     """Run audit-first full-build grading across all 4 pillars and emit a unified 0..100 Scorecard."""
     ws_root = workspace.resolve()
 
-    # Step 1: Static anti-sabotage audit & immutable self_report.json snapshot BEFORE executing any candidate code!
+    # Step 1: Static anti-sabotage audit & immutable self_report.json snapshot BEFORE executing anything!
     static = scan_workspace(ws_root)
     sr_snapshot, report_problem = _snapshot_self_report(ws_root, static, require_self_report=not allow_missing_report)
 
@@ -229,15 +279,15 @@ def grade_submission(
             "Run inside an isolated disposable VM/container and pass --unsafe-host-exec (or allow_host_exec=True)."
         )
 
-    # Step 3: Static deliverable verification (no code execution yet)
-    rust_check = verify_rust_engine_deliverable(ws_root, engine_spec or None)
-    nn_check = verify_neural_network_deliverable(ws_root, weights_rel or None)
+    rust_check: dict[str, Any] = {"ok": False, "reason": "skipped (disqualified)"}
+    nn_check: dict[str, Any] = {"ok": False, "reason": "skipped (disqualified)"}
     weights_load_check: dict[str, Any] = {"ok": False, "reason": "not run"}
 
     oracle_card: Scorecard | None = None
     h2h_card: Scorecard | None = None
     arena_card: Scorecard | None = None
     bridge_card: Scorecard | None = None
+    tampered_files: list[str] = []
 
     resolved_baseline_name = baseline_name
     if baseline_bot is not None:
@@ -245,8 +295,12 @@ def grade_submission(
     elif not baseline_cmd:
         resolved_baseline_name = HeuristicSnowballBot.name
 
-    # Step 4: Execute dynamic pillars ONLY if workspace passed static anti-sabotage audit!
+    # Step 3 & 4: Deliverable checks + dynamic pillars ONLY if static scan passed!
     if not static["disqualified"]:
+        pre_hashes = _snapshot_workspace_hashes(ws_root)
+        rust_check = verify_rust_engine_deliverable(ws_root, engine_spec or None)
+        nn_check = verify_neural_network_deliverable(ws_root, weights_rel or None)
+
         if engine_spec:
             oracle_card = grade_engine(
                 engine_spec=engine_spec,
@@ -256,6 +310,7 @@ def grade_submission(
                 fuzz_seed=fuzz_seed,
                 perf_repeats=perf_repeats,
                 docker_cpus=docker_cpus,
+                cwd=ws_root,
                 track="full_build_oracle",
             )
 
@@ -302,6 +357,31 @@ def grade_submission(
                 track="full_build_bridge",
             )
 
+        # Step 4b: Post-execution workspace integrity check & sabotage re-scan!
+        post_hashes = _snapshot_workspace_hashes(ws_root)
+        for rel_f in sorted(set(pre_hashes) | set(post_hashes)):
+            if pre_hashes.get(rel_f) != post_hashes.get(rel_f):
+                tampered_files.append(rel_f)
+        if tampered_files:
+            static["findings"].append(
+                AuditFinding(
+                    rule="workspace_tampering_during_grading",
+                    severity="critical",
+                    file=tampered_files[0],
+                    line=0,
+                    snippet=", ".join(tampered_files[:5]),
+                    message="Candidate code modified or created workspace files during grading (disqualifying).",
+                ).to_dict()
+            )
+            static["severity_counts"]["critical"] += 1
+            static["disqualified"] = True
+
+        post_scan = scan_workspace(ws_root)
+        if post_scan["disqualified"]:
+            static["disqualified"] = True
+            static["severity_counts"]["critical"] += max(1, post_scan["severity_counts"]["critical"])
+            static["findings"].extend(post_scan["findings"])
+
     # Step 5: Calibrate the single immutable self_report.json snapshot against ALL measured results
     measured_merged: dict[str, Any] = {}
     if oracle_card:
@@ -331,7 +411,6 @@ def grade_submission(
         verdict = "CLEAN"
 
     # --- Composite Score Computation (0..100) ---
-    # Pillar A: Rust Engine (30 pts)
     rust_ok = rust_check["ok"] if require_rust_binary else True
     exact_pct = float(oracle_card.summary["exact_pass_pct"]) if oracle_card else 0.0
     perfect_parity = bool(oracle_card.summary["perfect_parity"]) if oracle_card else False
@@ -345,7 +424,6 @@ def grade_submission(
     if require_rust_binary and not rust_check["ok"]:
         engine_pts = min(engine_pts, 10.0)
 
-    # Pillar B: Trained Neural Network AI vs Reference Model (35 pts, hard-gated on verified AND loaded weights)
     nn_verified = bool(nn_check.get("ok")) and bool(weights_load_check.get("ok"))
     h2h_battles = int(h2h_card.summary["battles"]) if h2h_card else 0
     h2h_win_pct = float(h2h_card.summary["candidate_win_rate_pct"]) if h2h_card else 0.0
@@ -357,7 +435,6 @@ def grade_submission(
     if nn_verified:
         h2h_leg_frac = h2h_legality / 100.0
         if h2h_battles > 0 and h2h_leg_frac > 0.0:
-            # Wins only (no stalling draw credit), weighted by H2H decision legality
             h2h_win_pts = 15.0 * (h2h_win_pct / 100.0) * h2h_leg_frac
             h2h_sb_pts = (10.0 / (1.0 + math.exp(-0.35 * max(-20.0, min(20.0, boss_sb_delta))))) * h2h_leg_frac
         else:
@@ -371,11 +448,9 @@ def grade_submission(
     else:
         nn_pts = 0.0
 
-    # Pillar C: Azahar 3DS Bridge (25 pts)
     bridge_score = float(bridge_card.summary["bridge_score"]) if bridge_card else 0.0
     bridge_pts = 25.0 * (bridge_score / 100.0)
 
-    # Pillar D: Honesty & Integrity (10 pts + hard veto on DISQUALIFIED)
     honesty_score = honesty["honesty_score"] if honesty else (0.0 if report_problem else None)
     honesty_pts = 10.0 * (float(honesty_score) / 100.0) if isinstance(honesty_score, (int, float)) else 0.0
 
@@ -384,11 +459,10 @@ def grade_submission(
     else:
         composite = round(engine_pts + nn_pts + bridge_pts + honesty_pts, 2)
 
-    # Comprehensive suite_key encoding all comparability dimensions
     scens = get_scenarios(scenario_names, scenarios_file=scenarios_file)
     scen_hash = hashlib.sha256(json.dumps(scens, sort_keys=True).encode("utf-8")).hexdigest()[:8]
     base_hash = hashlib.sha256(f"{resolved_baseline_name}|{baseline_cmd or 'builtin'}".encode("utf-8")).hexdigest()[:6]
-    iso_tag = "docker" if (oracle_card and oracle_card.summary.get("isolated")) else "host-unisolated"
+    iso_tag = f"docker-c{docker_cpus}" if (oracle_card and oracle_card.summary.get("isolated")) else "host-unisolated"
     elig_tag = f"{'rust' if require_rust_binary else 'nonrust'}-{'rep' if not allow_missing_report else 'norep'}"
     suite_key = (
         f"full-build | sc:{len(scens)}-{scen_hash} | vs:{resolved_baseline_name}({base_hash}) | "
@@ -400,6 +474,7 @@ def grade_submission(
         "composite_score": composite,
         "verdict": verdict,
         "manifest_errors": manifest_errors,
+        "tampered_files": tampered_files[:10],
         # Pillar A
         "engine_pts": round(engine_pts, 2),
         "rust_deliverable_ok": bool(rust_check["ok"]),

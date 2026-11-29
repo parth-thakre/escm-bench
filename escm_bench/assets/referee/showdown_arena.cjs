@@ -378,6 +378,9 @@ class FogTracker {
     this.revealedAbilities = new Map(); // _benchId -> string
     this.publicMonState = new Map(); // _benchId -> { hp_pct, status, fainted, level } observed ONLY from public log
     this.activeOppBenchId = null;
+    this.stintExistedBefore = false;
+    this.preStintPublicState = null;
+    this.stintNewMoves = new Set(); // moves newly added ONLY during the current active stint
     this.lastLogIdx = 0;
     for (const p of battle.sides[this.oppSideIdx].pokemon) {
       this.revealedMoves.set(p._benchId, new Set());
@@ -455,16 +458,36 @@ class FogTracker {
               || matches[0];
           }
           if (chosen) {
-            // On |replace| (Illusion broken!), reconcile apparent disguise bench slot with true species
             if (cmd === "replace" && this.activeOppBenchId !== null && this.activeOppBenchId !== chosen._benchId) {
+              // Illusion broke! Transfer ONLY moves newly used during this Illusion stint to true Zoroark,
+              // preserving any prior genuine observations of the disguise species (e.g. real Pikachu)!
               const oldId = this.activeOppBenchId;
               const oldMoves = this.revealedMoves.get(oldId);
               if (oldMoves && this.revealedMoves.has(chosen._benchId)) {
-                for (const mv of oldMoves) this.revealedMoves.get(chosen._benchId).add(mv);
-                oldMoves.clear();
+                for (const mv of this.stintNewMoves) {
+                  this.revealedMoves.get(chosen._benchId).add(mv);
+                  oldMoves.delete(mv);
+                }
               }
-              this.revealedIds.delete(oldId);
-              this.publicMonState.delete(oldId);
+              if (this.stintExistedBefore) {
+                if (this.preStintPublicState) {
+                  this.publicMonState.set(oldId, this.preStintPublicState);
+                }
+              } else {
+                this.revealedIds.delete(oldId);
+                this.publicMonState.delete(oldId);
+              }
+              this.stintNewMoves = new Set();
+              this.stintExistedBefore = this.revealedIds.has(chosen._benchId);
+              this.preStintPublicState = this.publicMonState.has(chosen._benchId)
+                ? { ...this.publicMonState.get(chosen._benchId) }
+                : null;
+            } else if (cmd === "switch" || cmd === "drag") {
+              this.stintExistedBefore = this.revealedIds.has(chosen._benchId);
+              this.preStintPublicState = this.publicMonState.has(chosen._benchId)
+                ? { ...this.publicMonState.get(chosen._benchId) }
+                : null;
+              this.stintNewMoves = new Set();
             }
             this.activeOppBenchId = chosen._benchId;
             this.revealedIds.add(chosen._benchId);
@@ -491,7 +514,11 @@ class FogTracker {
         this.revealedIds.add(targetBenchId);
         const mvId = GEN7_DEX.moves.get(parts[3]).id;
         if (mvId && this.revealedMoves.has(targetBenchId)) {
-          this.revealedMoves.get(targetBenchId).add(mvId);
+          const mvSet = this.revealedMoves.get(targetBenchId);
+          if (!mvSet.has(mvId) && targetBenchId === this.activeOppBenchId) {
+            this.stintNewMoves.add(mvId);
+          }
+          mvSet.add(mvId);
         }
       } else if (cmd === "-ability" && targetBenchId !== null && parts[3]) {
         const abId = GEN7_DEX.abilities.get(parts[3]).id;

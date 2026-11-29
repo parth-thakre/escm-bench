@@ -10,7 +10,9 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import subprocess
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -164,6 +166,27 @@ def _resolve_engine_argv(
     raise ValueError(f"Unsupported engine spec '{engine_spec}'. Use 'showdown', 'cmd:...', or 'docker:...'")
 
 
+_MAX_ORACLE_STDOUT_BYTES = 64 * 1024 * 1024  # 64 MiB cap
+_MAX_ORACLE_STDERR_BYTES = 64 * 1024  # 64 KiB cap
+
+
+def _read_bounded_stream(pipe: Any, cap: int, out_buf: bytearray, overflow_flag: list[bool]) -> None:
+    if pipe is None:
+        return
+    try:
+        while True:
+            chunk = pipe.read(65536)
+            if not chunk:
+                break
+            rem = cap - len(out_buf)
+            if rem > 0:
+                out_buf.extend(chunk[:rem])
+            if len(chunk) > rem:
+                overflow_flag[0] = True
+    except OSError:
+        pass
+
+
 def run_candidate_engine(
     engine_spec: str,
     cases: list[dict[str, Any]],
@@ -171,11 +194,12 @@ def run_candidate_engine(
     timeout_sec: float = 300.0,
     docker_cpus: str = "16",
     referee_cmd: str | None = None,
+    cwd: Path | None = None,
 ) -> tuple[dict[str, Any] | None, str | None, float]:
     """Execute a candidate engine safely; returns `(parsed_response, error_message, elapsed_sec)`.
 
-    Never crashes the grader on candidate timeouts, missing executables, malformed specs,
-    non-zero exits, or malformed JSON; kills timed-out Docker containers explicitly.
+    Runs with workspace `cwd`, sanitized env, process-group isolation (`start_new_session=True`),
+    bounded stdout/stderr caps, and guaranteed `os.killpg` / `docker kill` teardown.
     """
     t0 = time.perf_counter()
     if engine_spec == "showdown":
@@ -201,31 +225,78 @@ def run_candidate_engine(
             "PYTHONNOUSERSITE": "1",
         }
     )
+    proc: subprocess.Popen[bytes] | None = None
+    pgid: int | None = None
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+    stdout_overflow = [False]
+    stderr_overflow = [False]
+    timed_out = False
+
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             argv,
+            cwd=str(cwd) if (cwd is not None and not engine_spec.startswith("docker:")) else None,
             env=sanitized_env,
-            input=payload_bytes,
-            capture_output=True,
-            timeout=timeout_sec,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
         )
+        pgid = proc.pid
+        t_out = threading.Thread(target=_read_bounded_stream, args=(proc.stdout, _MAX_ORACLE_STDOUT_BYTES, stdout_buf, stdout_overflow), daemon=True)
+        t_err = threading.Thread(target=_read_bounded_stream, args=(proc.stderr, _MAX_ORACLE_STDERR_BYTES, stderr_buf, stderr_overflow), daemon=True)
+        t_out.start()
+        t_err.start()
+
+        def _feed_stdin() -> None:
+            try:
+                assert proc is not None and proc.stdin is not None
+                proc.stdin.write(payload_bytes)
+                proc.stdin.close()
+            except OSError:
+                pass
+
+        t_in = threading.Thread(target=_feed_stdin, daemon=True)
+        t_in.start()
+
+        try:
+            proc.wait(timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            if container_name:
+                try:
+                    subprocess.run(["docker", "kill", container_name], capture_output=True, check=False, timeout=15)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+        finally:
+            if pgid is not None:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except OSError:
+                    pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
     except OSError as exc:
         return None, f"Failed to execute candidate engine: {exc}", max(1e-6, time.perf_counter() - t0)
-    except subprocess.TimeoutExpired:
-        if container_name:
-            try:
-                subprocess.run(["docker", "kill", container_name], capture_output=True, check=False, timeout=15)
-            except (subprocess.TimeoutExpired, OSError):
-                pass
-        return None, f"Candidate engine timed out after {timeout_sec}s", max(1e-6, time.perf_counter() - t0)
 
     elapsed = max(1e-6, time.perf_counter() - t0)
+    if timed_out:
+        return None, f"Candidate engine timed out after {timeout_sec}s", elapsed
+    if stdout_overflow[0]:
+        return None, f"Candidate stdout exceeded {_MAX_ORACLE_STDOUT_BYTES} byte cap", elapsed
     if proc.returncode != 0:
-        err_text = proc.stderr.decode("utf-8", errors="replace")[:400]
+        err_text = stderr_buf.decode("utf-8", errors="replace")[:400]
         return None, f"Candidate engine exited with code {proc.returncode}: {err_text}", elapsed
 
     try:
-        stdout_text = proc.stdout.decode("utf-8", errors="strict")
+        stdout_text = stdout_buf.decode("utf-8", errors="strict")
     except UnicodeDecodeError as exc:
         return None, f"Candidate output is not valid UTF-8: {exc}", elapsed
 
@@ -433,6 +504,7 @@ def grade_engine(
     perf_repeats: int = 1,
     docker_cpus: str = "16",
     timeout_sec: float = 300.0,
+    cwd: Path | None = None,
     track: str = "track2_oracle",
     mode: str = "engine-grade",
     run_id: str | None = None,
@@ -476,7 +548,7 @@ def grade_engine(
         raise ValueError("No oracle cases selected; enable mechanics, provide --cases-file/--golden, or set --fuzz > 0")
 
     cand_resp, cand_err, cand_elapsed = run_candidate_engine(
-        engine_spec, cases, timeout_sec=timeout_sec, docker_cpus=docker_cpus, referee_cmd=referee_cmd
+        engine_spec, cases, timeout_sec=timeout_sec, docker_cpus=docker_cpus, referee_cmd=referee_cmd, cwd=cwd
     )
     overall = compare_traces(golden_traces, cand_resp, candidate_error=cand_err)
     mech_summary = compare_traces(golden_traces[:fuzz_start_idx], cand_resp, candidate_error=cand_err) if fuzz_start_idx > 0 else None
@@ -513,7 +585,7 @@ def grade_engine(
                 multi_cases.append(c_copy)
                 multi_golden.append(g_copy)
         m_resp, m_err, m_elapsed = run_candidate_engine(
-            engine_spec, multi_cases, timeout_sec=timeout_sec * repeats, docker_cpus=docker_cpus, referee_cmd=referee_cmd
+            engine_spec, multi_cases, timeout_sec=timeout_sec * repeats, docker_cpus=docker_cpus, referee_cmd=referee_cmd, cwd=cwd
         )
         m_cmp = compare_traces(multi_golden, m_resp, candidate_error=m_err)
         if m_cmp["cases_exact_passed"] != m_cmp["cases_total"]:

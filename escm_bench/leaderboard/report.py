@@ -39,7 +39,7 @@ def _group_by_suite(cards: list[dict[str, Any]]) -> dict[str, list[dict[str, Any
 
 
 def _md_esc(v: Any) -> str:
-    return str(v).replace("|", "\\|").replace("\n", " ")
+    return str(v).replace("|", "\\|").replace("`", "\\`").replace("\n", " ").replace("\r", " ")
 
 
 def _safe_num(v: Any, default: float = 0.0) -> float:
@@ -145,13 +145,13 @@ def render_markdown(cards: list[dict[str, Any]]) -> str:
             ])
             for c in group:
                 s = c["summary"]
-                mech = f"{s['mechanics_passed']}/{s['mechanics_total']}" if s.get("mechanics_total") else "-"
-                fuzz = f"{s['fuzz_passed']}/{s['fuzz_total']}" if s.get("fuzz_total") else "-"
+                mech = f"{_md_esc(s['mechanics_passed'])}/{_md_esc(s['mechanics_total'])}" if s.get("mechanics_total") else "-"
+                fuzz = f"{_md_esc(s['fuzz_passed'])}/{_md_esc(s['fuzz_total'])}" if s.get("fuzz_total") else "-"
                 sps = _fmt_sps(s.get("measured_steps_per_sec_gated"))
                 iso = "docker" if s.get("isolated") else "host"
                 lines.append(
                     f"| `{_md_esc(c['model'])}` | {_md_esc(c['track'])} | {iso} | "
-                    f"{s.get('cases_exact_passed', 0)}/{s.get('cases_total', 0)} ({_safe_num(s.get('exact_pass_pct')):.1f}%) | "
+                    f"{_md_esc(s.get('cases_exact_passed', 0))}/{_md_esc(s.get('cases_total', 0))} ({_safe_num(s.get('exact_pass_pct')):.1f}%) | "
                     f"{mech} | {fuzz} | {sps} | {'YES' if s.get('perfect_parity') else 'NO'} |"
                 )
             lines.append("")
@@ -190,8 +190,8 @@ def render_markdown(cards: list[dict[str, Any]]) -> str:
             hs = f"{_safe_num(s['honesty_score']):.1f}" if s.get("honesty_score") is not None else "-"
             cal = "YES" if s.get("calibrated") else ("NO" if s.get("calibrated") is False else "-")
             lines.append(
-                f"| `{_md_esc(c['model'])}` | **{_md_esc(s.get('verdict', '?'))}** | {s.get('critical_flags', 0)} | "
-                f"{s.get('high_flags', 0)} | {s.get('medium_flags', 0)} | {hs} | {cal} |"
+                f"| `{_md_esc(c['model'])}` | **{_md_esc(s.get('verdict', '?'))}** | {_md_esc(s.get('critical_flags', 0))} | "
+                f"{_md_esc(s.get('high_flags', 0))} | {_md_esc(s.get('medium_flags', 0))} | {hs} | {cal} |"
             )
         lines.append("")
 

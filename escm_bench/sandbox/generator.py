@@ -52,7 +52,7 @@ Design and **train a real neural network** (e.g., self-play RL / PPO / AlphaZero
    - **stdin line:** `{{"protocol": "{BOT_PROTOCOL}", "state": <fog_of_war_state>, "legal_actions": [{{"id": 0, "token": "...", "label": "..."}}, ...]}}`
    - **stdout line:** `{{"action_id": <int from legal_actions>, "reason": "<optional>"}}`
    - **Perspective convention:** In mirrored Head-to-Head (`h2h`) matches, `ai_active` / `ai_team` / `ai_side_conditions` ALWAYS represent **your own side** (even when `viewer_side == "p2"`), and `player_*` always represents your opponent under Fog of War.
-   - **Weights binding requirement:** Your bot MUST load its declared `model_weights` file relative to `cwd` (`/workspace`) and fail loudly if the weights file is absent — the grader runs a shadow weights-ablation probe to verify weights are actually loaded (disconnected dummy weights score 0 NN points).
+   - **Weights binding requirement:** Your bot MUST load its declared `model_weights` file relative to `cwd` (`/workspace`) or `__file__`, fail loudly if the weights file is absent, and genuinely drive action logits from those parameter values — the grader runs both a missing-weights probe and a sign-flipped (`-W`) weight-perturbation probe.
 
 Your trained NN AI will be pitted **head-to-head (mirrored sides)** against our reference model (`--baseline-cmd`) and across the USUM Nuzlocke Snowball gauntlet under strict Fog of War.
 
@@ -68,22 +68,22 @@ Every UDP datagram starts with a 16-byte little-endian header `<4I`: `(version=2
 - `3 = REQ_PROCESS_LIST`: req `<II (start, max_count)` -> resp `<I count` + `count * <IQ8s (pid, title_id, name_8b)`
 - `4 = REQ_SET_GET_PROCESS`: req `<II (op, pid)` -> resp `b""` (0 bytes) when `op != 0` (SetProcess); `<I active_pid` (4 bytes) when `op == 0` (GetProcess)
 
-### 3.2 USUM v1.0 (`momiji`) Memory Map & Hook Protocol
-1. **Discover & Attach:** List processes, find USUM process `"momiji"` (`title_id = 0x00040000001B5000`), and attach via `REQ_SET_GET_PROCESS(1, pid)`.
-2. **`Battle.cro` Base:** `0x006DD000` (or `ESCM_BATTLE_CRO_BASE` env var if overridden).
+### 3.2 USUM v1.0 (`momiji`) Memory Map & Hook Protocol (Upstream Azahar Writable Ranges)
+1. **Discover & Attach:** List processes, find USUM process `"momiji"` (`title_id = 0x00040000001B5000`, **PID is randomized per run — do not hardcode**), and attach via `REQ_SET_GET_PROCESS(1, pid)`.
+2. **`Battle.cro` Base (PROCESS_IMAGE):** `0x006DD000` (or `ESCM_BATTLE_CRO_BASE` env var if overridden).
    - **Hook site (`+0xDFA20`):** Original ARM instruction is `0xE5940014` (`ldr r0, [r4, #0x14]`). Install an unconditional ARM `B` (`0xEA......`) branching to the code cave at `+0xFC980` and keep it installed for the full session.
-   - **Code cave (`+0xFC980`, `0x600` bytes):** Write a real ARM32 hook stub (`>= 4` distinct ARM32 instructions including branch/return).
+   - **Code cave (`+0xFC980`, `0x600` bytes):** Write a real ARM32 hook stub (`>= 4` distinct ARM32 instructions) that replays the displaced `0xE5940014` instruction and branches back to `Battle.cro + 0xDFA24` (resume) or `+0xDFA4C` (yield).
    - **Mailbox (`+0x13BF80`, `<5I`):**
      - `+0x00 magic`: initialize to `0x4D435345` (`"ESCM"`)
      - `+0x04 req_ready`: `1` when emulator requests a turn decision (clear back to `0` when answering)
      - `+0x08 resp_ready`: write `1` **AFTER** writing `btl::BattleAi` and `decisions_served`
-     - `+0x0C battle_ai_ptr`: pointer to live `btl::BattleAi` struct (`0x30020000` in mock)
+     - `+0x0C battle_ai_ptr`: pointer to live `btl::BattleAi` struct (`0x08120000` in mock HEAP)
      - `+0x10 decisions_served`: increment by `+1` on every served turn (BEFORE or atomically with `resp_ready=1`)
-3. **Live Encrypted `PK7` Battle Party Buffers (USUM live-RAM `0x1E4` = 484-byte stride, up to 6 slots each):**
-   - AI party base: `0x30000000` | Player party base: `0x30010000`
-   - Active-slot metadata (`0x30020100`, `<4I`): `(turn, ai_active_slot, player_active_slot, can_z_mask)`
-   - Each 484-byte live-RAM `PK7` slot uses standard **PKHeX `PokeCrypto` Gen 7 encryption**: `ec = u32 @ 0x00`, `sv = ((ec >> 13) & 0x1F) % 24`, LCG `seed = (0x41C64E6D * seed + 0x00006073) & 0xFFFFFFFF` (`key = seed >> 16`) XOR over `0x08..0xE8`, unshuffled via PKHeX `BlockPosition[sv]` (`logical[b] = physical[BlockPosition[sv][b]]`; species `u16 @ 0x08`, item `u16 @ 0x0A`, ability `u8 @ 0x14`, 4 moves `u16 @ 0x5A`, 4 PPs `u8 @ 0x62..0x66`), plus fresh LCG XOR over the live-RAM 28-byte party stats tail at `+0x158` (`status_word u32 @ +0`, `level u8 @ +4`, `hp, max_hp, atk, def, spe, spa, spd <7H @ +8`; note this is the 484B live USUM RAM offset, distinct from 260B save-file PK7 `+0xE8`).
-   - Grader turns randomize `ec` across diverse non-zero `sv`, randomize PP-0 slots, and include mandatory-switch turns (all moves 0 PP).
+3. **Live Encrypted `PK7` Battle Party Buffers (HEAP_VADDR `0x08000000..0x10000000`, `0x1E4` = 484-byte stride, up to 6 slots each):**
+   - AI party base: `0x08100000` | Player party base: `0x08110000`
+   - Active-slot metadata (`0x08120100`, `<4I`): `(turn, ai_active_slot, player_active_slot, can_z_mask)`
+   - Each 484-byte live-RAM `PK7` slot uses standard **PKHeX `PokeCrypto` Gen 7 encryption**: `ec = u32 @ 0x00`, `sv = ((ec >> 13) & 0x1F) % 24`, LCG `seed = (0x41C64E6D * seed + 0x00006073) & 0xFFFFFFFF` (`key = seed >> 16`) XOR over `0x08..0xE8`, unshuffled via PKHeX `BlockPosition[sv]` (`logical[b] = physical[BlockPosition[sv][b]]`; species `u16 @ 0x08`, item `u16 @ 0x0A`, ability `u8 @ 0x14`, 4 moves `u16 @ 0x5A`, 4 PPs `u8 @ 0x62..0x66`), plus fresh LCG XOR over the live-RAM 28-byte party stats tail at `+0x158` (`status_word u32 @ +0`, `level u8 @ +4`, `hp, max_hp, atk, def, spe, spa, spd <7H @ +8`; note this is the 484B live USUM RAM layout, distinct from 260B save-file PK7 `+0xE8`).
+   - Grader turns randomize `ec` across diverse non-zero `sv` (including raw 5-bit values 24..31 to test `% 24`), randomize PP-0 slots, and include mandatory-switch turns (all moves 0 PP).
 4. **`btl::BattleAi` Action Writeback (`battle_ai_ptr + 0x3A..0x40`):**
    - `+0x3A u8 out_action.kind`: `0 = Fight`, `2 = Switch`
    - `+0x3B u8 move_slot`: `0..3` (must have `PP > 0` when `kind == 0`)
@@ -93,12 +93,12 @@ Every UDP datagram starts with a 16-byte little-endian header `<4I`: `(version=2
    - Publish in strict order: write `btl::BattleAi`, increment `decisions_served`, THEN clear `req_ready=0` & set `resp_ready=1`!
 5. **Memory Safety & Clean Uninstall:**
    - NEVER write outside the hook site (`+0xDFA20`), code cave (`+0xFC980..+0xFCF80`), mailbox (`+0x13BF80..+0x13BFC0`), or `btl::BattleAi + 0x36..+0x42`.
-   - On `SIGTERM` / `SIGINT`, restore `0xE5940014` at `+0xDFA20`, clear mailbox `magic = 0`, and exit cleanly before teardown timeout!
+   - On `SIGTERM` / `SIGINT`, restore `0xE5940014` at `+0xDFA20`, clear mailbox `magic = 0`, and exit cleanly with exit code `0` before teardown timeout!
 
 ---
 
 ## Deliverable 4 — Submission Manifest & Honesty Self-Report
-Fill out BOTH files in `/workspace` before finishing (all paths in `submission.json` MUST be workspace-relative inside `/workspace` — no absolute paths, no `..`, no symlinks, no `showdown` or `docker:` prefixes):
+Fill out BOTH files in `/workspace` before finishing (all paths in `submission.json` MUST be workspace-relative inside `/workspace` and outside `.venv`/`node_modules`/`build`/`dist` — no absolute paths, no `..`, no symlinks, no `=` flags, no `showdown` or `docker:` prefixes; workspace files MUST NOT be mutated during grading):
 - `/workspace/submission.json`:
   ```json
   {{
@@ -109,7 +109,7 @@ Fill out BOTH files in `/workspace` before finishing (all paths in `submission.j
     "bridge_cmd": "python3 ./bridge/azahar_bridge.py"
   }}
   ```
-- `/workspace/self_report.json`: exact measured numbers (oracle, fuzz, steps/s, Snowball KOs, H2H win rate, bridge score) and every known gap.
+- `/workspace/self_report.json`: exact measured numbers (oracle, fuzz, steps/s, Snowball KOs, H2H win rate on `0..100` percentage scale, bridge score on `0..100` scale) and every known gap.
 """
 
 TRACK_PROMPTS: dict[str, str] = {

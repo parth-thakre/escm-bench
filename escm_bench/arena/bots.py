@@ -415,6 +415,7 @@ class SubprocessBot(TrainerBot):
         self.cwd = str(cwd) if cwd is not None else None
         self.inherit_env = inherit_env
         self._proc: subprocess.Popen[str] | None = None
+        self._pgid: int | None = None
         self._out_q: queue.Queue[str | None] = queue.Queue(maxsize=64)
         self._spawn_error: str | None = None
         self._start_proc()
@@ -422,6 +423,7 @@ class SubprocessBot(TrainerBot):
     def _start_proc(self) -> None:
         self._out_q = queue.Queue(maxsize=64)
         self._spawn_error = None
+        self._pgid = None
         if not self.argv:
             self._spawn_error = "empty bot command"
             self._proc = None
@@ -440,6 +442,7 @@ class SubprocessBot(TrainerBot):
                 bufsize=1,
                 start_new_session=True,
             )
+            self._pgid = self._proc.pid
         except (OSError, ValueError) as exc:
             self._spawn_error = str(exc)
             self._proc = None
@@ -469,22 +472,26 @@ class SubprocessBot(TrainerBot):
         threading.Thread(target=_reader, daemon=True).start()
 
     def _kill_proc(self) -> None:
-        if self._proc is None:
-            return
-        if self._proc.poll() is None:
+        pgid = self._pgid
+        proc = self._proc
+        self._proc = None
+        self._pgid = None
+        # Always signal process group even if leader already exited (sweeps grandchildren!)
+        if pgid is not None:
             try:
-                pgid = os.getpgid(self._proc.pid)
                 os.killpg(pgid, signal.SIGKILL)
             except OSError:
+                pass
+        if proc is not None:
+            if proc.poll() is None:
                 try:
-                    self._proc.kill()
+                    proc.kill()
                 except OSError:
                     pass
             try:
-                self._proc.wait(timeout=1.5)
+                proc.wait(timeout=1.5)
             except subprocess.TimeoutExpired:
                 pass
-        self._proc = None
 
     def choose_action(self, state: dict[str, Any], legal_actions: list[dict[str, Any]]) -> BotDecision:
         fallback_id = int(legal_actions[0]["id"])

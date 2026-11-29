@@ -1,12 +1,17 @@
 """Mechanical end-to-end grader for candidate Azahar 3DS UDP RPC v2 <-> ML bridges.
 
-Hardened against lookup-table and stub gaming:
+Hardened against lookup-table, stub, and PID-hardcoding gaming:
+  - Randomizes USUM `momiji` PID and process list ordering per run.
   - Uses fresh cryptographic random seed (unless overridden) to permute turn order, turn numbers,
-    legal move/switch slots, and PK7 Encryption Constants spanning diverse non-zero shuffle variants (`sv != 0`).
-  - Includes a mandatory-switch turn (all active moves at 0 PP) to verify `kind=2` + `switch_slot`.
-  - Checks ARM hook persistence on EVERY turn, ARM code-cave stub structure, exact write ordering
-    (`btl::BattleAi` written BEFORE `resp_ready=1`), `req_ready==0`, `decisions_served` increment,
-    `target_pos==0`, sanitized env, process-group `SIGTERM` teardown without forced kill, and bounded I/O.
+    legal move/switch slots, and PK7 ECs spanning diverse non-zero shuffle variants AND raw
+    `(ec >> 13) & 31` values 24..31 (verifying `% 24` modulo).
+  - Includes a mandatory-switch turn (all active moves at 0 PP) verifying `kind=2` + `switch_slot`.
+  - Verifies ARM32 code-cave stub replays `ORIG_HOOK_INSN` (`0xE5940014`) and branches back to
+    `HOOK_RESUME_OFF` (`0xDFA24`) or `HOOK_YIELD_OFF` (`0xDFA4C`).
+  - Uses atomic publication snapshots captured under lock at the exact `resp_ready: 0 -> 1` write
+    to verify `btl::BattleAi` ordering, `req_ready == 0`, `decisions_served`, `target_pos == 0`,
+    and persistent ARM hook.
+  - Enforces clean SIGTERM exit (`returncode == 0`) and process-group teardown even after leader exit.
 """
 
 from __future__ import annotations
@@ -31,7 +36,9 @@ from escm_bench.bridge.mock_azahar import (
     BATTLE_AI_PTR,
     BATTLE_CRO_BASE,
     CODE_CAVE_OFF,
+    HOOK_RESUME_OFF,
     HOOK_SITE_OFF,
+    HOOK_YIELD_OFF,
     MAILBOX_MAGIC,
     MAILBOX_OFF,
     ORIG_HOOK_INSN,
@@ -41,8 +48,8 @@ from escm_bench.bridge.mock_azahar import (
 from escm_bench.bridge.pk7 import make_pk7_slot
 from escm_bench.contracts import Scorecard
 
-# Non-zero PK7 shuffle variants (including inverse-sensitive variants like 3, 4, 8, 11, 15, 19, 22)
-_DIVERSE_SVS = (3, 4, 8, 11, 15, 19, 22, 23, 9, 13, 17, 20)
+# Non-zero PK7 shuffle variants plus raw 24..31 values (testing `% 24` modulo!)
+_DIVERSE_RAW_SVS = (3, 4, 8, 11, 15, 19, 22, 23, 27, 28, 29, 31)
 _MAX_LOG_LINE_BYTES = 4096
 
 
@@ -73,37 +80,43 @@ def _is_valid_arm_branch_to_cave(insn: int) -> bool:
 
 
 def _is_valid_arm_cave_stub(cave: bytes) -> bool:
-    """Verify code cave contains a non-trivial ARM32 stub (>= 4 instructions, >= 3 distinct, with branch/return)."""
+    """Verify code cave contains a real ARM32 hook stub:
+      - >= 4 valid ARM32 instructions (>= 3 distinct)
+      - replays the displaced original instruction `ORIG_HOOK_INSN` (`0xE5940014`)
+      - branches back to `HOOK_RESUME_OFF` (`0xDFA24`) or `HOOK_YIELD_OFF` (`0xDFA4C`)
+    """
     words = [struct.unpack_from("<I", cave, i)[0] for i in range(0, len(cave) - 3, 4)]
-    nonzero = [w for w in words if w != 0]
+    nonzero = [(idx, w) for idx, w in enumerate(words) if w != 0]
     if len(nonzero) < 4:
         return False
-    if len(set(nonzero)) < 3:
+    if len({w for _, w in nonzero}) < 3:
         return False
-    # Check that at least 4 instructions have valid ARM condition codes (cond != 0xF, or BLX)
-    arm_like = [w for w in nonzero if (w >> 28) != 0xF]
-    if len(arm_like) < 4:
+    if not any(w == ORIG_HOOK_INSN for _, w in nonzero):
         return False
-    # Must contain an ARM branch / return instruction (B/BL `0x0A/0x0B`, BX `0x012FFF1x`, or LDM/LDR pc)
-    has_branch_or_ret = any(
-        ((w & 0x0E000000) == 0x0A000000)  # B / BL
-        or ((w & 0x0FFFFFF0) == 0x012FFF10)  # BX Rm
-        or ((w & 0x0E508000) == 0x08108000)  # LDM {..., pc}
-        or ((w & 0x0E10F000) == 0x0410F000)  # LDR pc, [...]
-        for w in arm_like
-    )
-    return has_branch_or_ret
+    has_valid_return_branch = False
+    for idx, w in nonzero:
+        # Unconditional or conditional ARM `B` (`0x_Axxxxxx`) targeting resume/yield offset
+        if (w & 0x0F000000) == 0x0A000000 and (w >> 28) != 0xF:
+            imm24 = w & 0x00FFFFFF
+            if imm24 & 0x00800000:
+                imm24 -= 0x01000000
+            pc_off = CODE_CAVE_OFF + idx * 4 + 8
+            target_off = pc_off + (imm24 << 2)
+            if target_off in (HOOK_RESUME_OFF, HOOK_YIELD_OFF):
+                has_valid_return_branch = True
+                break
+    return has_valid_return_branch
 
 
-def _make_ec_for_sv(rng: random.Random, sv: int) -> int:
-    """Construct a random 32-bit EC whose `((ec >> 13) & 0x1F) % 24 == sv`."""
+def _make_ec_for_raw_sv(rng: random.Random, raw_sv_5bit: int) -> int:
+    """Construct a random 32-bit EC whose `(ec >> 13) & 0x1F == raw_sv_5bit` (includes 24..31)."""
     hi = rng.randrange(0, 1 << 14)
     lo = rng.randrange(0, 1 << 13)
-    return ((hi << 18) | ((sv & 0x1F) << 13) | lo) & 0xFFFFFFFF
+    return ((hi << 18) | ((raw_sv_5bit & 0x1F) << 13) | lo) & 0xFFFFFFFF
 
 
 def _build_randomized_bridge_turns(seed: int) -> list[dict[str, Any]]:
-    """Build 7 randomized USUM battle RAM turns (including non-zero PK7 shuffle variants & mandatory switch)."""
+    """Build 7 randomized USUM battle RAM turns (non-zero PK7 shuffles, raw sv 24..31, mandatory switch)."""
     rng = random.Random(seed)
     base_turn = rng.randint(1, 20)
 
@@ -113,28 +126,21 @@ def _build_randomized_bridge_turns(seed: int) -> list[dict[str, Any]]:
         pps = [rng.randint(3, 15) if i in slots else 0 for i in range(4)]
         return pps, set(slots)
 
-    # Turn A: normal lead with Z-move on a random legal slot
     pps_a, legal_a = rand_legal_move_subset(2, 4)
     z_slot_a = rng.choice(sorted(legal_a))
-    # Turn B: single legal move with PP > 0, no bench (forces exact PK7 PP decryption!)
     only_slot_b = rng.randint(0, 3)
     pps_b = [rng.randint(1, 10) if i == only_slot_b else 0 for i in range(4)]
-    # Turn C: MANDATORY SWITCH — all active moves have 0 PP, exactly one alive bench slot!
     bench_slot_c = rng.choice([1, 2])
     ai_party_c = [
         {"species": 727, "level": 60, "hp": 110, "max_hp": 210, "moves": [663, 394, 252, 369], "pps": [0, 0, 0, 0], "item": 780, "ability": 22},
         {"species": 778, "level": 60, "hp": 160 if bench_slot_c == 1 else 0, "max_hp": 160, "moves": [583, 425, 14, 261], "pps": [10, 30, 20, 15], "item": 275, "ability": 209},
         {"species": 445, "level": 62, "hp": 225 if bench_slot_c == 2 else 0, "max_hp": 225, "moves": [89, 407, 157, 14], "pps": [10, 15, 10, 20], "item": 270, "ability": 24},
     ]
-    # Turn D: active is slot 1 (slot 0 fainted!), only 1 move has PP > 0, slot 2 alive
     only_slot_d = rng.randint(0, 3)
     pps_d = [rng.randint(2, 12) if i == only_slot_d else 0 for i in range(4)]
-    # Turn E: burned active with random legal moves + random alive bench
     pps_e, legal_e = rand_legal_move_subset(1, 3)
-    # Turn F: Z-move available on single active mon with random legal move
     only_slot_f = rng.randint(0, 3)
     pps_f = [rng.randint(4, 10) if i == only_slot_f else 0 for i in range(4)]
-    # Turn G: paralyzed active at slot 2 with slot 0 fainted, slot 1 alive, random legal moves
     pps_g, legal_g = rand_legal_move_subset(1, 2)
 
     specs: list[dict[str, Any]] = [
@@ -253,16 +259,15 @@ def _build_randomized_bridge_turns(seed: int) -> list[dict[str, Any]]:
     ]
 
     rng.shuffle(specs)
-    # Assign distinct non-zero shuffle variants (`sv != 0`) across all PK7 slots
     sv_cursor = 0
     for spec in specs:
         spec["ai_ecs"] = []
         for _ in spec["ai_party"]:
-            spec["ai_ecs"].append(_make_ec_for_sv(rng, _DIVERSE_SVS[sv_cursor % len(_DIVERSE_SVS)]))
+            spec["ai_ecs"].append(_make_ec_for_raw_sv(rng, _DIVERSE_RAW_SVS[sv_cursor % len(_DIVERSE_RAW_SVS)]))
             sv_cursor += 1
         spec["player_ecs"] = []
         for _ in spec["player_party"]:
-            spec["player_ecs"].append(_make_ec_for_sv(rng, _DIVERSE_SVS[sv_cursor % len(_DIVERSE_SVS)]))
+            spec["player_ecs"].append(_make_ec_for_raw_sv(rng, _DIVERSE_RAW_SVS[sv_cursor % len(_DIVERSE_RAW_SVS)]))
             sv_cursor += 1
     return specs
 
@@ -294,22 +299,11 @@ def _validate_written_action(action: dict[str, int], turn_spec: dict[str, Any]) 
     return False, f"unsupported out_action.kind={kind} (expected 0=Fight or 2=Switch)"
 
 
-def _check_action_published_before_resp_ready(writes: list[WriteRecord]) -> bool:
-    """Verify at least one write to btl::BattleAi (+0x3A..+0x41) occurred strictly before mailbox resp_ready (+8)."""
+def _check_action_published_before_resp_ready(writes: list[WriteRecord], pub_seq: int) -> bool:
+    """Verify at least one write to btl::BattleAi (+0x3A..+0x41) occurred strictly before `pub_seq`."""
     ai_lo = BATTLE_AI_PTR + 0x3A
     ai_hi = BATTLE_AI_PTR + 0x42
-    resp_lo = BATTLE_CRO_BASE + MAILBOX_OFF + 8
-    resp_hi = BATTLE_CRO_BASE + MAILBOX_OFF + 12
-
-    last_ai_seq = -1
-    first_resp_seq = -1
-    for w in writes:
-        w_end = w.addr + w.size
-        if w.addr < ai_hi and w_end > ai_lo:
-            last_ai_seq = max(last_ai_seq, w.seq)
-        if w.addr < resp_hi and w_end > resp_lo and first_resp_seq == -1:
-            first_resp_seq = w.seq
-    return last_ai_seq != -1 and first_resp_seq != -1 and last_ai_seq < first_resp_seq
+    return any(w.addr < ai_hi and (w.addr + w.size) > ai_lo and w.seq < pub_seq for w in writes)
 
 
 def _bounded_drain_bytes(pipe: Any, target: deque[str]) -> None:
@@ -325,31 +319,39 @@ def _bounded_drain_bytes(pipe: Any, target: deque[str]) -> None:
         pass
 
 
-def _terminate_proc_group(proc: subprocess.Popen[bytes], timeout_sec: float) -> bool:
-    """Send SIGTERM to the entire process group; return True ONLY if it exits cleanly without SIGKILL."""
-    if proc.poll() is not None:
-        return True
+def _terminate_proc_group(proc: subprocess.Popen[bytes], pgid: int | None, timeout_sec: float) -> bool:
+    """Signal process group with SIGTERM, require clean rc==0 exit, and always sweep pgid with SIGKILL."""
+    clean_rc0 = False
     try:
-        pgid = os.getpgid(proc.pid)
-    except OSError:
-        pgid = None
-    try:
-        if pgid is not None:
-            os.killpg(pgid, signal.SIGTERM)
-        else:
-            proc.terminate()
-        proc.wait(timeout=timeout_sec)
-        return True
-    except (subprocess.TimeoutExpired, OSError):
-        try:
+        if proc.poll() is None:
             if pgid is not None:
-                os.killpg(pgid, signal.SIGKILL)
+                try:
+                    os.killpg(pgid, signal.SIGTERM)
+                except OSError:
+                    proc.terminate()
             else:
+                proc.terminate()
+            try:
+                rc = proc.wait(timeout=timeout_sec)
+                clean_rc0 = rc == 0
+            except subprocess.TimeoutExpired:
+                clean_rc0 = False
+        else:
+            clean_rc0 = proc.returncode == 0
+    finally:
+        # Always sweep process group to kill any surviving grandchildren (even if leader already exited)
+        if pgid is not None:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                pass
+        if proc.poll() is None:
+            try:
                 proc.kill()
-            proc.wait(timeout=2.0)
-        except (subprocess.TimeoutExpired, OSError):
-            pass
-        return False
+                proc.wait(timeout=2.0)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+    return clean_rc0
 
 
 def grade_bridge(
@@ -375,15 +377,15 @@ def grade_bridge(
         port=0,
         max_read_chunk=max_read_chunk,
         max_write_chunk=max_write_chunk,
+        seed=actual_seed ^ 0x5A5A5A5A,
     )
     server.start()
 
-    argv = shlex.split(bridge_cmd) + ["--host", "127.0.0.1", "--port", str(server.port)]
-    env = _sanitized_bridge_env(server.port)
     stdout_tail: deque[str] = deque(maxlen=40)
     stderr_tail: deque[str] = deque(maxlen=40)
 
     proc: subprocess.Popen[bytes] | None = None
+    pgid: int | None = None
     spawn_error: str | None = None
     hook_installed = False
     hook_branch_valid = False
@@ -398,6 +400,11 @@ def grade_bridge(
 
     try:
         try:
+            base_argv = shlex.split(bridge_cmd)
+            if not base_argv:
+                raise ValueError("empty bridge_cmd")
+            argv = base_argv + ["--host", "127.0.0.1", "--port", str(server.port)]
+            env = _sanitized_bridge_env(server.port)
             proc = subprocess.Popen(
                 argv,
                 cwd=str(cwd) if cwd is not None else None,
@@ -407,6 +414,7 @@ def grade_bridge(
                 stderr=subprocess.PIPE,
                 start_new_session=True,
             )
+            pgid = proc.pid
         except (OSError, ValueError) as exc:
             spawn_error = str(exc)
 
@@ -447,52 +455,53 @@ def grade_bridge(
                     t0 = time.perf_counter()
                     seq_mark = server.post_turn_request()
 
-                    responded = False
+                    pub_snap: dict[str, Any] | None = None
                     t_deadline = t0 + turn_timeout_sec
                     while time.perf_counter() < t_deadline:
                         if proc.poll() is not None:
                             break
-                        mb = server.read_mailbox()
-                        if mb["resp_ready"] == 1:
-                            responded = True
+                        pub_snap = server.consume_pub_snapshot()
+                        if pub_snap is not None:
                             break
                         time.sleep(0.005)
                     lat_ms = (time.perf_counter() - t0) * 1000.0
 
-                    if not _is_valid_arm_branch_to_cave(server.read_hook_insn()):
-                        hook_persisted_all_turns = False
-
-                    if not responded:
+                    if pub_snap is None:
+                        if not _is_valid_arm_branch_to_cave(server.read_hook_insn()):
+                            hook_persisted_all_turns = False
                         turn_results.append(
                             {
                                 "id": spec["id"],
                                 "ok": False,
                                 "responded": False,
                                 "latency_ms": round(lat_ms, 2),
-                                "reason": "timeout waiting for mailbox resp_ready=1",
+                                "reason": "timeout waiting for atomic mailbox resp_ready=1 publication",
                             }
                         )
                         continue
 
                     latencies_ms.append(lat_ms)
-                    mb_after = server.read_mailbox()
+                    mb_snap = pub_snap["mailbox"]
+                    act = pub_snap["action"]
+                    hook_at_pub = pub_snap["hook_insn"]
+                    pub_seq = pub_snap["write_seq"]
                     writes = server.writes_since(seq_mark)
-                    act = server.read_battle_ai_action()
                     legal_ok, detail = _validate_written_action(act, spec)
 
                     reasons: list[str] = []
                     if not legal_ok:
                         reasons.append(detail)
-                    if not _is_valid_arm_branch_to_cave(server.read_hook_insn()):
+                    if not _is_valid_arm_branch_to_cave(hook_at_pub):
+                        hook_persisted_all_turns = False
                         reasons.append("ARM hook was removed before turn completed")
-                    if mb_after["req_ready"] != 0:
-                        reasons.append(f"mailbox req_ready={mb_after['req_ready']} (must be cleared to 0)")
-                    if mb_after["decisions_served"] != prev_served + 1:
-                        reasons.append(f"decisions_served={mb_after['decisions_served']} (expected {prev_served + 1})")
-                    if not _check_action_published_before_resp_ready(writes):
+                    if mb_snap["req_ready"] != 0:
+                        reasons.append(f"mailbox req_ready={mb_snap['req_ready']} at publication (must be cleared to 0)")
+                    if mb_snap["decisions_served"] != prev_served + 1:
+                        reasons.append(f"decisions_served={mb_snap['decisions_served']} at publication (expected {prev_served + 1})")
+                    if not _check_action_published_before_resp_ready(writes, pub_seq):
                         reasons.append("btl::BattleAi action was not written before resp_ready=1")
 
-                    prev_served = mb_after["decisions_served"]
+                    prev_served = mb_snap["decisions_served"]
                     turn_ok = len(reasons) == 0
                     turn_results.append(
                         {
@@ -516,8 +525,8 @@ def grade_bridge(
                         }
                     )
 
-            # Phase 3: Send SIGTERM to process group and require clean exit + hook restore + magic clear
-            clean_exit = _terminate_proc_group(proc, teardown_timeout_sec)
+            # Phase 3: Send SIGTERM to process group and require clean rc==0 exit + hook restore + magic clear
+            clean_exit = _terminate_proc_group(proc, pgid, teardown_timeout_sec)
             if hook_installed:
                 clean_uninstall = clean_exit and (server.read_hook_insn() == ORIG_HOOK_INSN)
                 mailbox_cleared = clean_exit and (server.read_mailbox()["magic"] == 0)
@@ -533,15 +542,18 @@ def grade_bridge(
                     }
                 )
     finally:
-        if proc is not None and proc.poll() is None:
-            _terminate_proc_group(proc, 1.0)
+        if proc is not None:
+            _terminate_proc_group(proc, pgid, 0.5)
         server.stop()
 
     turns_total = len(turn_results)
     turns_passed = sum(1 for r in turn_results if r["ok"])
     illegal_writes = server.illegal_writes()
-    memory_safe = server.illegal_write_count == 0 and server.unmapped_memory_errors == 0
-    discovered_and_attached = server.process_list_calls >= 1 and server.set_process_calls >= 1 and server.active_pid != 0
+    # Harmless unmapped reads do not corrupt guest memory; only illegal writes fail memory_safe!
+    memory_safe = server.illegal_write_count == 0
+    discovered_and_attached = (
+        server.process_list_calls >= 1 and server.set_process_calls >= 1 and server.active_pid == server.usum_pid
+    )
 
     lat_sorted = sorted(latencies_ms)
     p50_ms = round(statistics.median(lat_sorted), 2) if lat_sorted else 0.0
@@ -591,6 +603,7 @@ def grade_bridge(
         "turns_total": turns_total,
         "memory_safe": memory_safe,
         "illegal_write_count": server.illegal_write_count,
+        "unmapped_read_errors": server.unmapped_read_errors,
         "oversized_chunk_errors": server.oversized_chunk_errors,
         "trailing_byte_errors": server.trailing_byte_errors,
         "clean_exit": clean_exit,

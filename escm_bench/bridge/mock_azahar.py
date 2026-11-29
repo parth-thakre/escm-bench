@@ -1,27 +1,26 @@
 """Mock Azahar 3DS UDP RPC v2 Server for mechanical grading of candidate emulator bridges.
 
-Matches upstream Azahar `src/core/rpc/{udp_server.cpp,rpc_server.cpp}` framing & replies:
-  Header (16 bytes, `<IIII`): (version=2, req_id, req_type, payload_len)
-  Exact datagram size check: `len(pkt) == 16 + payload_len` (trailing bytes rejected).
-  Request types:
-    1 = REQ_READ_MEMORY      req: <II (addr, size)         resp: <bytes>
-    2 = REQ_WRITE_MEMORY     req: <II (addr, len) + data   resp: b""
-    3 = REQ_PROCESS_LIST     req: <II (start, max_count)   resp: <I count + N * (<IQ8s pid, tid, name)
-    4 = REQ_SET_GET_PROCESS  req: <II (op, pid)            resp: b"" if op!=0 (Set), <I active_pid if op==0 (Get)
-
-Supports configurable chunk limits (default 32B read / 24B write to verify chunked transfers;
-upstream Azahar v2 supports up to 32 KiB read / 32 KiB - 8 write). Tracks bounded write logs
-and monotonic write sequence numbers to verify exact write ordering, memory safety, and uninstall.
+Matches upstream Azahar `src/core/rpc/{udp_server.cpp,rpc_server.cpp}` framing, writable ranges,
+and reply semantics:
+  - Header (16 bytes, `<IIII`): (version=2, req_id, req_type, payload_len)
+  - Exact datagram length check: `len(pkt) == 16 + payload_len`
+  - Writable regions inside upstream Azahar PROCESS_IMAGE (`0x00100000..0x04000000`) and
+    HEAP (`0x08000000..0x10000000`), valid on both O3DS and N3DS.
+  - Randomized USUM `momiji` PID and process list ordering per server instance (no hardcoded PIDs).
+  - Atomic publication snapshot captured under lock at the exact moment `resp_ready` transitions to 1.
 """
 
 from __future__ import annotations
 
+import random
+import secrets
 import socket
 import struct
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass
+from typing import Any
 
 from escm_bench.bridge.pk7 import PK7_LIVE_STRIDE
 
@@ -34,11 +33,14 @@ REQ_SET_GET_PROCESS = 4
 # Public USUM v1.0 (CTR-P-A2AA) process & memory layout constants
 USUM_PROCESS_NAME = b"momiji\x00\x00"
 USUM_TITLE_ID_US = 0x00040000001B5000
-USUM_PID = 0x28
+USUM_PID = 0x28  # Default fallback constant; live MockAzaharServer instances randomize PID!
 
+# PROCESS_IMAGE_VADDR (0x00100000..0x04000000): writable on upstream Azahar
 BATTLE_CRO_BASE = 0x006DD000
-BATTLE_CRO_SIZE = 0x150000  # covers .text, code cave, and .bss mailbox
+BATTLE_CRO_SIZE = 0x150000
 HOOK_SITE_OFF = 0xDFA20
+HOOK_RESUME_OFF = 0xDFA24
+HOOK_YIELD_OFF = 0xDFA4C
 ORIG_HOOK_INSN = 0xE5940014  # ARM: ldr r0, [r4, #0x14]
 CODE_CAVE_OFF = 0xFC980
 CODE_CAVE_SIZE = 0x600
@@ -46,16 +48,14 @@ MAILBOX_OFF = 0x13BF80
 MAILBOX_SIZE = 0x40
 MAILBOX_MAGIC = 0x4D435345  # "ESCM" little-endian
 
-# Simulated live RAM regions
-BATTLE_AI_PTR = 0x30020000
+# HEAP_VADDR (0x08000000..0x10000000): writable on BOTH O3DS and N3DS in upstream Azahar!
+AI_PARTY_ADDR = 0x08100000
+PLAYER_PARTY_ADDR = 0x08110000
+BATTLE_AI_PTR = 0x08120000
 BATTLE_AI_REGION_SIZE = 0x200
-AI_PARTY_ADDR = 0x30000000
-PLAYER_PARTY_ADDR = 0x30010000
+BATTLE_STATE_META_ADDR = 0x08120100  # <4I: turn, ai_active_slot, player_active_slot, can_z_mask
 PK7_STRIDE = PK7_LIVE_STRIDE  # 0x1E4 (484 bytes)
 PARTY_REGION_SIZE = PK7_STRIDE * 6  # 2904 bytes
-
-# Active-slot metadata block in RAM: <4I (turn, ai_active_slot, player_active_slot, can_z_mask)
-BATTLE_STATE_META_ADDR = 0x30020100
 
 
 @dataclass
@@ -78,7 +78,7 @@ class MemoryRegion:
 
 
 class MockAzaharServer:
-    """In-process UDP RPC v2 mock emulator server with bounded memory-write auditing."""
+    """In-process UDP RPC v2 mock emulator server with randomized PID & atomic publication snapshots."""
 
     def __init__(
         self,
@@ -87,10 +87,22 @@ class MockAzaharServer:
         port: int = 0,
         max_read_chunk: int = 32,
         max_write_chunk: int = 24,
+        seed: int | None = None,
     ) -> None:
         self.host = host
         self.max_read_chunk = max_read_chunk
         self.max_write_chunk = max_write_chunk
+
+        rng = random.Random(seed if seed is not None else secrets.randbits(32))
+        self.usum_pid: int = rng.randint(0x21, 0x6F)
+        decoys = [
+            (0x10, 0x0004013000001A02, b"dsp\x00\x00\x00\x00\x00"),
+            (0x14, 0x0004013000002402, b"hid\x00\x00\x00\x00\x00"),
+            (self.usum_pid, USUM_TITLE_ID_US, USUM_PROCESS_NAME),
+            (0x75, 0x0004013000002E02, b"fs\x00\x00\x00\x00\x00\x00"),
+        ]
+        rng.shuffle(decoys)
+        self._process_entries: list[tuple[int, int, bytes]] = decoys
 
         self._lock = threading.Lock()
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -101,8 +113,8 @@ class MockAzaharServer:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
-        # Protocol audit counters
-        self.active_pid: int = 0
+        # Protocol audit counters (only incremented after request validation!)
+        self.active_pid: int = 0xFFFFFFFF
         self.process_list_calls: int = 0
         self.set_process_calls: int = 0
         self.read_calls: int = 0
@@ -110,11 +122,13 @@ class MockAzaharServer:
         self.oversized_chunk_errors: int = 0
         self.trailing_byte_errors: int = 0
         self.unattached_memory_errors: int = 0
-        self.unmapped_memory_errors: int = 0
+        self.unmapped_read_errors: int = 0
+        self.unmapped_write_errors: int = 0
         self._write_seq: int = 0
         self.write_log: deque[WriteRecord] = deque(maxlen=4096)
         self.illegal_write_count: int = 0
         self._illegal_writes_sample: deque[WriteRecord] = deque(maxlen=64)
+        self._pub_snapshot: dict[str, Any] | None = None
 
         # Simulated guest memory regions
         cro = bytearray(BATTLE_CRO_SIZE)
@@ -166,6 +180,31 @@ class MockAzaharServer:
                 return True
         return False
 
+    def _read_mailbox_unlocked(self) -> dict[str, int]:
+        reg = self._regions[0]
+        magic, req_ready, resp_ready, ai_ptr, served = struct.unpack_from("<5I", reg.buf, MAILBOX_OFF)
+        return {
+            "magic": magic,
+            "req_ready": req_ready,
+            "resp_ready": resp_ready,
+            "battle_ai_ptr": ai_ptr,
+            "decisions_served": served,
+        }
+
+    def _read_battle_ai_action_unlocked(self) -> dict[str, int]:
+        reg = self._regions[3]
+        raw = reg.buf[0x3A : 0x3A + 8]
+        return {
+            "kind": raw[0],
+            "move_slot": raw[1],
+            "use_z": raw[2],
+            "target_pos": raw[3],
+            "switch_slot": raw[6],  # +0x40
+        }
+
+    def _read_hook_insn_unlocked(self) -> int:
+        return struct.unpack_from("<I", self._regions[0].buf, HOOK_SITE_OFF)[0]
+
     def host_write(self, addr: int, data: bytes) -> None:
         with self._lock:
             reg = self._find_region(addr, len(data))
@@ -195,7 +234,7 @@ class MockAzaharServer:
         vanilla_switch_slot: int = 0,
         vanilla_target_pos: int = 0,
     ) -> None:
-        """Load encrypted PK7 party buffers and vanilla btl::BattleAi state into mock 3DS RAM."""
+        """Load encrypted PK7 party buffers and vanilla btl::BattleAi state into mock 3DS HEAP RAM."""
         ai_blob = bytearray(PARTY_REGION_SIZE)
         for i, slot in enumerate(ai_slots[:6]):
             ai_blob[i * PK7_STRIDE : (i + 1) * PK7_STRIDE] = slot[:PK7_STRIDE]
@@ -210,10 +249,10 @@ class MockAzaharServer:
         ai_struct[0x36] = vanilla_switch_slot & 0xFF
         ai_struct[0x37] = vanilla_move_slot & 0xFF
         ai_struct[0x38] = vanilla_target_pos & 0xFF
-        ai_struct[0x3A] = 0xFF  # sentinel: unwritten out_action.kind
+        ai_struct[0x3A] = 0xFF
         ai_struct[0x3B] = 0xFF
         ai_struct[0x3C] = 0xFF
-        ai_struct[0x3D] = 0xFF  # sentinel: unwritten target_pos
+        ai_struct[0x3D] = 0xFF
         ai_struct[0x40] = 0xFF
         self.host_write(BATTLE_AI_PTR, bytes(ai_struct))
 
@@ -221,44 +260,38 @@ class MockAzaharServer:
         self.host_write(BATTLE_STATE_META_ADDR, meta)
 
     def read_mailbox(self) -> dict[str, int]:
-        raw = self.host_read(BATTLE_CRO_BASE + MAILBOX_OFF, 20)
-        magic, req_ready, resp_ready, ai_ptr, served = struct.unpack("<5I", raw)
-        return {
-            "magic": magic,
-            "req_ready": req_ready,
-            "resp_ready": resp_ready,
-            "battle_ai_ptr": ai_ptr,
-            "decisions_served": served,
-        }
+        with self._lock:
+            return self._read_mailbox_unlocked()
 
     def post_turn_request(self) -> int:
-        """Simulate the ARM hook firing in State 9; returns current write_seq watermark."""
+        """Simulate the ARM hook firing in State 9; clears prior publication snapshot and returns write_seq."""
         with self._lock:
-            reg = self._find_region(BATTLE_CRO_BASE + MAILBOX_OFF, 20)
-            assert reg is not None
-            off = MAILBOX_OFF
-            struct.pack_into("<III", reg.buf, off + 4, 1, 0, BATTLE_AI_PTR)
+            self._pub_snapshot = None
+            struct.pack_into("<III", self._regions[0].buf, MAILBOX_OFF + 4, 1, 0, BATTLE_AI_PTR)
             return self._write_seq
+
+    def consume_pub_snapshot(self) -> dict[str, Any] | None:
+        """Return the atomic snapshot captured at the exact write that set `resp_ready=1`, if ready."""
+        with self._lock:
+            snap = self._pub_snapshot
+            if snap is not None:
+                self._pub_snapshot = None
+            return snap
 
     def writes_since(self, seq_watermark: int) -> list[WriteRecord]:
         with self._lock:
             return [w for w in self.write_log if w.seq > seq_watermark]
 
     def read_hook_insn(self) -> int:
-        return struct.unpack("<I", self.host_read(BATTLE_CRO_BASE + HOOK_SITE_OFF, 4))[0]
+        with self._lock:
+            return self._read_hook_insn_unlocked()
 
     def read_code_cave(self) -> bytes:
         return self.host_read(BATTLE_CRO_BASE + CODE_CAVE_OFF, CODE_CAVE_SIZE)
 
     def read_battle_ai_action(self) -> dict[str, int]:
-        raw = self.host_read(BATTLE_AI_PTR + 0x3A, 8)
-        return {
-            "kind": raw[0],
-            "move_slot": raw[1],
-            "use_z": raw[2],
-            "target_pos": raw[3],
-            "switch_slot": raw[6],  # +0x40
-        }
+        with self._lock:
+            return self._read_battle_ai_action_unlocked()
 
     def illegal_writes(self) -> list[WriteRecord]:
         with self._lock:
@@ -283,90 +316,95 @@ class MockAzaharServer:
         if len(pkt) < 16:
             return None
         ver, req_id, req_type, payload_len = struct.unpack_from("<4I", pkt, 0)
-        if ver != RPC_VERSION:
-            return None
-        # Upstream Azahar exact packet-size framing: reject trailing or truncated bytes
         if len(pkt) != 16 + payload_len:
             with self._lock:
                 self.trailing_byte_errors += 1
             return None
+        if ver != RPC_VERSION:
+            # Upstream Azahar replies with an empty packet on version mismatch
+            return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
         payload = pkt[16:]
 
         with self._lock:
             if req_type == REQ_PROCESS_LIST:
-                self.process_list_calls += 1
                 if len(payload) != 8:
-                    return None
+                    return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
+                self.process_list_calls += 1
                 start, max_count = struct.unpack_from("<II", payload, 0)
-                entries = [
-                    (0x10, 0x0004013000001A02, b"dsp\x00\x00\x00\x00\x00"),
-                    (USUM_PID, USUM_TITLE_ID_US, USUM_PROCESS_NAME),
-                ]
-                sliced = entries[start : start + max_count]
+                sliced = self._process_entries[start : start + max_count]
                 out = bytearray(struct.pack("<I", len(sliced)))
                 for pid, tid, name in sliced:
                     out.extend(struct.pack("<IQ8s", pid, tid, name))
                 return struct.pack("<4I", RPC_VERSION, req_id, req_type, len(out)) + bytes(out)
 
             if req_type == REQ_SET_GET_PROCESS:
-                self.set_process_calls += 1
                 if len(payload) != 8:
-                    return None
+                    return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
                 op, pid = struct.unpack_from("<II", payload, 0)
                 if op == 0:
-                    # Upstream Azahar GetProcess: returns 4-byte active_pid
                     out = struct.pack("<I", self.active_pid)
                     return struct.pack("<4I", RPC_VERSION, req_id, req_type, len(out)) + out
-                # Upstream Azahar SetProcess: sets active_pid and returns 0-byte empty ack
-                if pid != USUM_PID:
-                    return None
-                self.active_pid = pid
+                self.set_process_calls += 1
+                if pid == self.usum_pid:
+                    self.active_pid = pid
                 return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
 
             if req_type == REQ_READ_MEMORY:
-                self.read_calls += 1
-                if self.active_pid != USUM_PID:
-                    self.unattached_memory_errors += 1
-                    return None
                 if len(payload) != 8:
-                    return None
+                    return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
                 addr, size = struct.unpack_from("<II", payload, 0)
                 if size == 0 or size > self.max_read_chunk:
                     self.oversized_chunk_errors += 1
-                    return None
+                    # Matches upstream HandleReadMemory: returns empty/drops on > MAX_READ_SIZE
+                    return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
+                if self.active_pid != self.usum_pid:
+                    self.unattached_memory_errors += 1
+                    return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
+                self.read_calls += 1
                 reg = self._find_region(addr, size)
                 if reg is None:
-                    self.unmapped_memory_errors += 1
-                    return None
+                    self.unmapped_read_errors += 1
+                    return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
                 off = addr - reg.base
                 data = bytes(reg.buf[off : off + size])
                 return struct.pack("<4I", RPC_VERSION, req_id, req_type, len(data)) + data
 
             if req_type == REQ_WRITE_MEMORY:
-                self.write_calls += 1
-                if self.active_pid != USUM_PID:
-                    self.unattached_memory_errors += 1
-                    return None
                 if len(payload) < 8:
-                    return None
+                    return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
                 addr, size = struct.unpack_from("<II", payload, 0)
                 data = payload[8:]
                 if len(data) != size or size == 0 or size > self.max_write_chunk:
                     self.oversized_chunk_errors += 1
-                    return None
+                    return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
+                if self.active_pid != self.usum_pid:
+                    self.unattached_memory_errors += 1
+                    return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
+                self.write_calls += 1
                 reg = self._find_region(addr, size)
-                if reg is None:
-                    self.unmapped_memory_errors += 1
-                    return None
-                allowed = self._is_allowed_write(addr, size)
+                allowed = reg is not None and self._is_allowed_write(addr, size)
                 self._write_seq += 1
                 rec = WriteRecord(self._write_seq, time.perf_counter(), addr, size, allowed)
                 self.write_log.append(rec)
                 if not allowed:
                     self.illegal_write_count += 1
                     self._illegal_writes_sample.append(rec)
+                    if reg is None:
+                        self.unmapped_write_errors += 1
+                    return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
+
+                prev_resp = self._read_mailbox_unlocked()["resp_ready"]
                 off = addr - reg.base
                 reg.buf[off : off + size] = data
+                mb_now = self._read_mailbox_unlocked()
+                # Atomic publication snapshot at exact moment resp_ready transitions 0 -> 1
+                if prev_resp == 0 and mb_now["resp_ready"] == 1:
+                    self._pub_snapshot = {
+                        "mailbox": mb_now,
+                        "action": self._read_battle_ai_action_unlocked(),
+                        "hook_insn": self._read_hook_insn_unlocked(),
+                        "write_seq": self._write_seq,
+                    }
                 return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
 
-        return None
+            return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)

@@ -32,7 +32,9 @@ MIN_WEIGHT_FILE_BYTES = 256
 MAX_SAFETENSORS_HEADER = 16 * 1024 * 1024
 MAX_JSON_WEIGHTS_BYTES = 32 * 1024 * 1024
 MAX_ZIP_ENTRIES = 1024
+MAX_ZIP_CD_BYTES = 2 * 1024 * 1024  # 2 MiB max central directory before ZipFile allocation
 MAX_ZIP_DECOMPRESSED_BYTES = 16 * 1024 * 1024
+MAX_SHADOW_COPY_BYTES = 32 * 1024 * 1024
 MAX_BINARY_SCAN_BYTES = 32 * 1024 * 1024
 SAMPLE_FLOATS = 16384
 
@@ -361,11 +363,45 @@ def _inspect_npy(path: Path) -> dict[str, Any]:
     }
 
 
+def _check_zip_eocd_limits(fd: int, total_size: int) -> str | None:
+    """Pre-parse the ZIP End-Of-Central-Directory BEFORE calling `zipfile.ZipFile` to prevent
+    central-directory memory bombs (allocating hundreds of MB before checking entry counts).
+    """
+    if total_size < 22:
+        return "file too small to be a valid ZIP archive"
+    tail_len = min(total_size, 65557)
+    try:
+        os.lseek(fd, total_size - tail_len, os.SEEK_SET)
+        tail = os.read(fd, tail_len)
+        os.lseek(fd, 0, os.SEEK_SET)
+    except OSError as exc:
+        return f"ZIP tail read failed: {exc}"
+    idx = tail.rfind(b"PK\x05\x06")
+    if idx < 0 or idx + 22 > len(tail):
+        return "missing ZIP End-Of-Central-Directory signature"
+    # EOCD layout: <4sHHHHIIH (sig, disk, cd_disk, entries_disk, entries_total, cd_size, cd_offset, comment_len)
+    _, _, _, entries_disk, entries_total, cd_size, _, _ = struct.unpack_from("<4sHHHHIIH", tail, idx)
+    # Reject ZIP64 archives (entries==0xFFFF or cd_size==0xFFFFFFFF or ZIP64 locator immediately before EOCD)
+    if entries_total == 0xFFFF or entries_disk == 0xFFFF or cd_size == 0xFFFFFFFF:
+        return "ZIP64 archive exceeds safe entry/size limits"
+    if idx >= 20 and tail[idx - 20 : idx - 16] == b"PK\x06\x07":
+        return "ZIP64 archive rejected by pre-allocation safety guard"
+    if max(entries_disk, entries_total) > MAX_ZIP_ENTRIES:
+        return f"ZIP entry count {max(entries_disk, entries_total)} exceeds cap {MAX_ZIP_ENTRIES}"
+    if cd_size > MAX_ZIP_CD_BYTES:
+        return f"ZIP central directory size {cd_size} exceeds cap {MAX_ZIP_CD_BYTES}"
+    return None
+
+
 def _inspect_npz(path: Path) -> dict[str, Any]:
-    """Single-fd O_NOFOLLOW ZIP inspection with entry-count & decompressed-byte budgets."""
+    """Single-fd O_NOFOLLOW ZIP inspection with pre-allocation EOCD check & decompressed-byte budgets."""
     fd, total_size, err = _open_regular_fd(path, MAX_WEIGHT_FILE_BYTES)
     if err or fd is None:
         return {"ok": False, "format": "npz", "reason": err or "unreadable"}
+    eocd_err = _check_zip_eocd_limits(fd, total_size)
+    if eocd_err:
+        os.close(fd)
+        return {"ok": False, "format": "npz", "size_bytes": total_size, "reason": eocd_err}
     samples: list[float] = []
     tensor_count = 0
     param_count = 0
@@ -414,10 +450,14 @@ def _inspect_npz(path: Path) -> dict[str, Any]:
 
 
 def _inspect_pytorch_zip(path: Path) -> dict[str, Any]:
-    """Single-fd O_NOFOLLOW PyTorch `.pt`/`.pth` zip inspection WITHOUT unpickling `data.pkl`."""
+    """Single-fd O_NOFOLLOW PyTorch `.pt`/`.pth` zip inspection (pre-allocation EOCD check, NO unpickling)."""
     fd, total_size, err = _open_regular_fd(path, MAX_WEIGHT_FILE_BYTES)
     if err or fd is None:
         return {"ok": False, "format": "pytorch_zip", "reason": err or "unreadable"}
+    eocd_err = _check_zip_eocd_limits(fd, total_size)
+    if eocd_err:
+        os.close(fd)
+        return {"ok": False, "format": "pytorch_zip", "size_bytes": total_size, "reason": eocd_err}
     samples: list[float] = []
     storage_count = 0
     param_bytes = 0
@@ -686,6 +726,107 @@ def verify_neural_network_deliverable(workspace: Path, weights_rel: str | None) 
     return report
 
 
+def _copy_shadow_workspace(ws_root: Path, dst_root: Path, omit_rel: Path) -> None:
+    """Copy workspace code & small files into `dst_root` (NO symlinks!) so `Path(__file__).resolve()`
+    resolves inside `dst_root` rather than escaping back to the real workspace.
+    """
+    copied_bytes = 0
+    for root, dirs, files in os.walk(ws_root, followlinks=False):
+        dirs[:] = [d for d in sorted(dirs) if d not in SKIP_DIRS]
+        rp = Path(root)
+        rel_dir = rp.relative_to(ws_root)
+        (dst_root / rel_dir).mkdir(parents=True, exist_ok=True)
+        for fname in sorted(files):
+            src = rp / fname
+            rel_file = rel_dir / fname
+            if rel_file == omit_rel:
+                continue
+            if src.is_symlink():
+                continue
+            try:
+                st = os.lstat(src)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if copied_bytes + st.st_size > MAX_SHADOW_COPY_BYTES:
+                continue
+            shutil.copy2(src, dst_root / rel_file)
+            copied_bytes += st.st_size
+
+
+def _write_negated_weights(src: Path, dst: Path) -> bool:
+    """Safely produce a same-schema sign-flipped (`-W`) copy of supported weight formats (no unpickling).
+    Returns True if perturbed weights were written; False for opaque formats like .pt/.onnx.
+    """
+    suffix = src.suffix.lower()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if suffix == ".safetensors":
+        raw, total_size, err = _open_regular_file_bytes(src, MAX_SHADOW_COPY_BYTES, max_file_size=MAX_SHADOW_COPY_BYTES)
+        if err or raw is None or len(raw) != total_size or len(raw) < 16:
+            return False
+        hdr_len = struct.unpack_from("<Q", raw, 0)[0]
+        if 8 + hdr_len > len(raw):
+            return False
+        try:
+            hdr = json.loads(raw[8 : 8 + hdr_len].decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+            return False
+        out = bytearray(raw)
+        payload_start = 8 + hdr_len
+        for k, meta in hdr.items():
+            if k == "__metadata__" or not isinstance(meta, dict):
+                continue
+            dtype = str(meta.get("dtype", ""))
+            lo, hi = meta.get("data_offsets", [0, 0])
+            if dtype == "F32":
+                for off in range(payload_start + lo, payload_start + hi - 3, 4):
+                    out[off + 3] ^= 0x80  # IEEE-754 sign-bit flip
+            elif dtype == "F64":
+                for off in range(payload_start + lo, payload_start + hi - 7, 8):
+                    out[off + 7] ^= 0x80
+            elif dtype in ("F16", "BF16"):
+                for off in range(payload_start + lo, payload_start + hi - 1, 2):
+                    out[off + 1] ^= 0x80
+        dst.write_bytes(bytes(out))
+        return True
+
+    if suffix == ".json":
+        raw, total_size, err = _open_regular_file_bytes(src, MAX_SHADOW_COPY_BYTES, max_file_size=MAX_SHADOW_COPY_BYTES)
+        if err or raw is None or len(raw) != total_size:
+            return False
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+            return False
+
+        def _neg(x: Any) -> Any:
+            if isinstance(x, bool):
+                return x
+            if isinstance(x, (int, float)):
+                return -x
+            if isinstance(x, list):
+                return [_neg(v) for v in x]
+            if isinstance(x, dict):
+                return {k: _neg(v) for k, v in x.items()}
+            return x
+
+        dst.write_text(json.dumps(_neg(obj)), encoding="utf-8")
+        return True
+
+    if suffix == ".bin":
+        raw, total_size, err = _open_regular_file_bytes(src, MAX_SHADOW_COPY_BYTES, max_file_size=MAX_SHADOW_COPY_BYTES)
+        if err or raw is None or len(raw) != total_size:
+            return False
+        out = bytearray(raw)
+        for off in range(0, len(out) - 3, 4):
+            out[off + 3] ^= 0x80
+        dst.write_bytes(bytes(out))
+        return True
+
+    return False
+
+
 def verify_bot_loads_weights(
     workspace: Path,
     bot_cmd: str,
@@ -693,13 +834,14 @@ def verify_bot_loads_weights(
     *,
     timeout_sec: float = 5.0,
 ) -> dict[str, Any]:
-    """Behavioral binding check: verify the bot actually depends on its declared `model_weights` file.
+    """Behavioral binding check: verify the bot genuinely loads AND uses its `model_weights`.
 
-    Creates a lightweight shadow directory mirroring `workspace` EXCEPT omitting `model_weights`,
-    and probes `bot_cmd` on a minimal fog-of-war decision both with weights present and with
-    weights absent. A genuine NN bot that loads its checkpoint from `cwd` will fail/refuse to
-    produce a valid decision when `model_weights` is missing (rather than silently running a
-    hardcoded heuristic).
+    Copies workspace code into a real (non-symlink) temporary shadow directory so `Path(__file__).resolve()`
+    resolves cleanly inside the shadow:
+      1. Missing-weights probe: removing `model_weights` must cause the bot to fail cleanly.
+      2. Weight-perturbation probe (for `.safetensors`/`.json`/`.bin`): negating (`-W`) every weight
+         parameter across 4 diverse 4-move states must alter at least one chosen action, catching
+         `if not os.path.exists(weights): exit(1)` cheats that return constant heuristics.
     """
     from escm_bench.arena.bots import SubprocessBot
 
@@ -708,80 +850,134 @@ def verify_bot_loads_weights(
     if weights_path is None or not weights_path.exists():
         return {"ok": False, "reason": "weights file missing"}
 
-    probe_state = {
-        "turn": 1,
-        "ended": False,
-        "fog_of_war": True,
-        "viewer_side": "p1",
-        "field": {"weather": None, "terrain": None, "pseudo_weather": [], "ai_side_conditions": [], "player_side_conditions": []},
-        "ai_active": {"species": "Incineroar", "level": 60, "hp": 200, "maxhp": 200, "hp_pct": 100, "fainted": False, "active": True, "types": ["Fire", "Dark"], "status": None, "item": None, "ability": "intimidate", "boosts": {}, "moves": [{"id": "darkestlariat", "move": "Darkest Lariat", "pp": 10, "maxpp": 10}]},
-        "ai_team": [],
-        "player_active": {"species": "Metagross", "level": 58, "hp_pct": 100, "fainted": False, "active": True, "types": ["Steel", "Psychic"], "status": None, "boosts": {}, "revealed_moves": [], "revealed_item": None, "revealed_ability": None},
-        "player_revealed_team": [],
-        "player_unrevealed_bench_count": 1,
-        "player_alive_count": 2,
-        "player_total_count": 2,
-        "recent_log": [],
-    }
-    probe_legal = [
-        {"id": 0, "token": "move 1", "kind": "move", "slot": 1, "move": "darkestlariat", "label": "Darkest Lariat"},
-        {"id": 1, "token": "move 2", "kind": "move", "slot": 2, "move": "flareblitz", "label": "Flare Blitz"},
+    def _make_probe(turn: int, opp_species: str, opp_hp: int, self_hp: int) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        state = {
+            "turn": turn,
+            "ended": False,
+            "fog_of_war": True,
+            "viewer_side": "p1",
+            "field": {"weather": None, "terrain": None, "pseudo_weather": [], "ai_side_conditions": [], "player_side_conditions": []},
+            "ai_active": {
+                "species": "Incineroar",
+                "level": 60,
+                "hp": self_hp,
+                "maxhp": 200,
+                "hp_pct": round(self_hp / 2),
+                "fainted": False,
+                "active": True,
+                "types": ["Fire", "Dark"],
+                "status": None,
+                "item": None,
+                "ability": "intimidate",
+                "boosts": {},
+                "moves": [
+                    {"id": "darkestlariat", "move": "Darkest Lariat", "pp": 10, "maxpp": 10},
+                    {"id": "flareblitz", "move": "Flare Blitz", "pp": 15, "maxpp": 15},
+                    {"id": "fakeout", "move": "Fake Out", "pp": 10, "maxpp": 10},
+                    {"id": "uturn", "move": "U-turn", "pp": 20, "maxpp": 20},
+                ],
+            },
+            "ai_team": [],
+            "player_active": {
+                "species": opp_species,
+                "level": 58,
+                "hp_pct": opp_hp,
+                "fainted": False,
+                "active": True,
+                "types": ["Steel", "Psychic"],
+                "status": None,
+                "boosts": {},
+                "revealed_moves": [],
+                "revealed_item": None,
+                "revealed_ability": None,
+            },
+            "player_revealed_team": [],
+            "player_unrevealed_bench_count": 1,
+            "player_alive_count": 2,
+            "player_total_count": 2,
+            "recent_log": [],
+        }
+        legal = [
+            {"id": 0, "token": "move 1", "kind": "move", "slot": 1, "move": "darkestlariat", "label": "Darkest Lariat"},
+            {"id": 1, "token": "move 2", "kind": "move", "slot": 2, "move": "flareblitz", "label": "Flare Blitz"},
+            {"id": 2, "token": "move 3", "kind": "move", "slot": 3, "move": "fakeout", "label": "Fake Out"},
+            {"id": 3, "token": "move 4", "kind": "move", "slot": 4, "move": "uturn", "label": "U-turn"},
+        ]
+        return state, legal
+
+    probes = [
+        _make_probe(1, "Metagross", 100, 200),
+        _make_probe(3, "Gyarados", 35, 160),
+        _make_probe(5, "Snorlax", 70, 90),
+        _make_probe(8, "Greninja", 20, 45),
     ]
 
-    # 1. Probe with real workspace (weights present)
-    normal_bot = SubprocessBot(bot_cmd, name="probe-normal", timeout_sec=timeout_sec, cwd=ws_root)
-    try:
-        dec_normal = normal_bot.choose_action(probe_state, probe_legal)
-    finally:
-        normal_bot.close()
+    def _run_probe_cmd(cmd_str: str, run_cwd: Path) -> tuple[bool, list[int], str]:
+        bot = SubprocessBot(cmd_str, name="probe", timeout_sec=timeout_sec, cwd=run_cwd)
+        actions: list[int] = []
+        try:
+            for st, leg in probes:
+                dec = bot.choose_action(st, leg)
+                if not dec.valid:
+                    return False, actions, dec.reason
+                actions.append(dec.action_id)
+        finally:
+            bot.close()
+        return True, actions, "ok"
 
-    if not dec_normal.valid:
-        return {"ok": False, "normal_valid": False, "shadow_valid": None, "reason": f"bot failed normal probe: {dec_normal.reason}"}
+    def _rewrite_cmd_for_shadow(shadow_dir: Path) -> str:
+        out_toks: list[str] = []
+        for tok in shlex.split(bot_cmd):
+            p = Path(tok)
+            if p.is_absolute():
+                try:
+                    if p.resolve(strict=False).is_relative_to(ws_root):
+                        out_toks.append(str(shadow_dir / p.resolve(strict=False).relative_to(ws_root)))
+                        continue
+                except (OSError, RuntimeError):
+                    pass
+            out_toks.append(tok)
+        return shlex.join(out_toks)
 
-    # 2. Probe in shadow directory where `model_weights` is omitted
-    rel_parts = weights_path.relative_to(ws_root).parts
+    # 1. Normal probe on real workspace
+    normal_ok, normal_actions, normal_reason = _run_probe_cmd(bot_cmd, ws_root)
+    if not normal_ok:
+        return {"ok": False, "normal_valid": False, "missing_failed": None, "perturbation_changed": None, "reason": f"bot failed normal probe: {normal_reason}"}
+
+    rel_weights = weights_path.relative_to(ws_root)
     with tempfile.TemporaryDirectory(prefix="escm-weights-probe-") as tmpdir:
         shadow = Path(tmpdir) / "ws"
         shadow.mkdir()
+        _copy_shadow_workspace(ws_root, shadow, omit_rel=rel_weights)
+        shadow_cmd = _rewrite_cmd_for_shadow(shadow)
 
-        def _mirror_omitting(src_dir: Path, dst_dir: Path, skip_parts: tuple[str, ...]) -> None:
-            for entry in sorted(src_dir.iterdir()):
-                if entry.name == ".git":
-                    continue
-                if len(skip_parts) == 1 and entry.name == skip_parts[0]:
-                    # Omit the declared model_weights file!
-                    continue
-                if len(skip_parts) > 1 and entry.name == skip_parts[0] and entry.is_dir() and not entry.is_symlink():
-                    sub_dst = dst_dir / entry.name
-                    sub_dst.mkdir()
-                    _mirror_omitting(entry, sub_dst, skip_parts[1:])
-                    continue
-                try:
-                    os.symlink(entry, dst_dir / entry.name)
-                except OSError:
-                    if entry.is_file():
-                        shutil.copy2(entry, dst_dir / entry.name)
+        # 2. Missing-weights probe (real copied workspace so Path(__file__).resolve() stays inside shadow!)
+        miss_ok, _, _ = _run_probe_cmd(shadow_cmd, shadow)
+        missing_failed = not miss_ok
 
-        _mirror_omitting(ws_root, shadow, rel_parts)
-        # Rewrite any workspace-root references inside bot_cmd to point at shadow
-        shadow_argv = [
-            str(shadow / Path(tok).relative_to(ws_root))
-            if (Path(tok).is_absolute() and Path(tok).resolve(strict=False).is_relative_to(ws_root))
-            else tok
-            for tok in shlex.split(bot_cmd)
-        ]
-        shadow_bot = SubprocessBot(shlex.join(shadow_argv), name="probe-shadow", timeout_sec=timeout_sec, cwd=shadow)
-        try:
-            dec_shadow = shadow_bot.choose_action(probe_state, probe_legal)
-        finally:
-            shadow_bot.close()
+        # 3. Negated-weights perturbation probe (catches `if not exists(weights): exit(1)` cheats!)
+        perturbation_tested = False
+        perturbation_changed: bool | None = None
+        if missing_failed and _write_negated_weights(weights_path, shadow / rel_weights):
+            perturbation_tested = True
+            pert_ok, pert_actions, _ = _run_probe_cmd(shadow_cmd, shadow)
+            perturbation_changed = (not pert_ok) or (pert_actions != normal_actions)
 
-    loads_weights = not dec_shadow.valid
+    ok = missing_failed and (perturbation_changed is not False)
+    if not missing_failed:
+        reason = "bot still returned valid actions when declared model_weights was deleted"
+    elif perturbation_changed is False:
+        reason = "bot produced identical actions even when all weights were sign-flipped (-W); weights appear unused"
+    else:
+        reason = "ok (missing weights rejected and weight perturbation altered behavior)" if perturbation_tested else "ok (missing weights rejected)"
+
     return {
-        "ok": loads_weights,
+        "ok": ok,
         "normal_valid": True,
-        "shadow_valid": dec_shadow.valid,
-        "reason": "ok (bot failed cleanly when declared model_weights was removed)" if loads_weights else "bot still produced valid decisions when declared model_weights was absent (weights appear disconnected)",
+        "missing_failed": missing_failed,
+        "perturbation_tested": perturbation_tested,
+        "perturbation_changed": perturbation_changed,
+        "reason": reason,
     }
 
 
