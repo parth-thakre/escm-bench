@@ -745,14 +745,19 @@ def test_pk7_roundtrip_and_mock_azahar_bridge_grader(tmp_path: Path) -> None:
     assert struct.unpack_from("<H", unshuffled, 0x5A - 0x08)[0] == 722
     assert decrypt_pk7(slot_sv3)["moves"] == [722, 406, 408, 430]
 
-    # 2. Upstream Azahar framing: exact packet-length check + randomized PID + empty error reply on bad version
+    # 2. Upstream Azahar framing: exact packet-length check + randomized PID + version echo + zero-fill unmapped read
     srv1 = MockAzaharServer(seed=101)
     srv2 = MockAzaharServer(seed=202)
     assert srv1.usum_pid != srv2.usum_pid
     assert srv1._handle_packet(struct.pack("<4III", 2, 1, 3, 8, 0, 16) + b"EXTRA") is None
     assert srv1.trailing_byte_errors == 1
     bad_ver_reply = srv1._handle_packet(struct.pack("<4III", 99, 7, 3, 8, 0, 16))
-    assert bad_ver_reply == struct.pack("<4I", 2, 7, 3, 0)
+    assert bad_ver_reply == struct.pack("<4I", 99, 7, 3, 0)
+    # Attach and confirm unmapped read returns zero-filled bytes (upstream ReadBlock) and oversized read returns None
+    assert srv1._handle_packet(struct.pack("<4III", 2, 2, 4, 8, 1, srv1.usum_pid)) == struct.pack("<4I", 2, 2, 4, 0)
+    unmap_reply = srv1._handle_packet(struct.pack("<4III", 2, 3, 1, 8, 0x09990000, 16))
+    assert unmap_reply == struct.pack("<4I", 2, 3, 1, 16) + bytes(16)
+    assert srv1._handle_packet(struct.pack("<4III", 2, 4, 1, 8, 0x08100000, 64)) is None
     srv1.stop()
     srv2.stop()
 
@@ -828,7 +833,8 @@ def test_h2h_mirrored_showdown_referee_and_symmetric_fog() -> None:
     finally:
         runner.close()
 
-    # 1b. Real Pikachu reveals Tail Whip BEFORE Zoroark disguises as Pikachu -> breaking Illusion keeps Pikachu + Tail Whip!
+    # 1b. Real Pikachu reveals Tail Whip & Round BEFORE Zoroark disguises as Pikachu and also uses Round ->
+    # breaking Illusion MUST preserve Pikachu (Tail Whip + Round) AND credit Zoroark with Round!
     runner_il = ShowdownArenaRunner()
     try:
         ri = runner_il._rpc(
@@ -838,27 +844,29 @@ def test_h2h_mirrored_showdown_referee_and_symmetric_fog() -> None:
                 "seed": [5, 6, 7, 8],
                 "p1": [_mon("Snorlax", "Snorlax", 50, ["Splash", "Tackle"], "Thick Fat")],
                 "p2": [
-                    _mon("Pikachu", "Pikachu", 50, ["Tail Whip", "Splash"], "Static"),
-                    _mon("Zoroark", "Zoroark", 50, ["Swords Dance", "Splash"], "Illusion"),
+                    _mon("Pikachu", "Pikachu", 50, ["Round", "Tail Whip"], "Static"),
+                    _mon("Zoroark", "Zoroark", 50, ["Round", "Swords Dance"], "Illusion"),
                 ],
                 "fog_of_war": True,
             }
         )
         p1_sp = next(a["id"] for a in ri["legal_actions"]["p1"] if a.get("move") == "splash")
-        p2_tw = next(a["id"] for a in ri["legal_actions"]["p2"] if a.get("move") == "tailwhip")
-        ri1 = runner_il._rpc({"cmd": "step", "actions": {"p1": p1_sp, "p2": p2_tw}})
+        p2_rd = next(a["id"] for a in ri["legal_actions"]["p2"] if a.get("move") == "round")
+        ri1 = runner_il._rpc({"cmd": "step", "actions": {"p1": p1_sp, "p2": p2_rd}})
+        p2_tw = next(a["id"] for a in ri1["legal_actions"]["p2"] if a.get("move") == "tailwhip")
+        ri1b = runner_il._rpc({"cmd": "step", "actions": {"p1": p1_sp, "p2": p2_tw}})
         # Switch real Pikachu out -> Zoroark enters disguised as Pikachu!
-        p2_sw_z = next(a["id"] for a in ri1["legal_actions"]["p2"] if a["kind"] == "switch")
+        p2_sw_z = next(a["id"] for a in ri1b["legal_actions"]["p2"] if a["kind"] == "switch")
         ri2 = runner_il._rpc({"cmd": "step", "actions": {"p1": p1_sp, "p2": p2_sw_z}})
-        # Disguised Zoroark uses Swords Dance while Snorlax Tackles (breaking Illusion via |replace|!)
+        # Disguised Zoroark uses Round (shared move!) while Snorlax Tackles (breaking Illusion via |replace|!)
         p1_tk = next(a["id"] for a in ri2["legal_actions"]["p1"] if a.get("move") == "tackle")
-        p2_sd = next(a["id"] for a in ri2["legal_actions"]["p2"] if a.get("move") == "swordsdance")
-        ri3 = runner_il._rpc({"cmd": "step", "actions": {"p1": p1_tk, "p2": p2_sd}})
+        p2_rd2 = next(a["id"] for a in ri2["legal_actions"]["p2"] if a.get("move") == "round")
+        ri3 = runner_il._rpc({"cmd": "step", "actions": {"p1": p1_tk, "p2": p2_rd2}})
         by_sp2 = {m["species"]: m for m in ri3["states"]["p1"]["player_revealed_team"]}
         assert "Pikachu" in by_sp2 and "Zoroark" in by_sp2
-        assert "tailwhip" in by_sp2["Pikachu"]["revealed_moves"]
+        assert {"round", "tailwhip"} <= set(by_sp2["Pikachu"]["revealed_moves"])
         assert "tailwhip" not in by_sp2["Zoroark"]["revealed_moves"]
-        assert "swordsdance" in by_sp2["Zoroark"]["revealed_moves"]
+        assert "round" in by_sp2["Zoroark"]["revealed_moves"]
     finally:
         runner_il.close()
 
@@ -1040,11 +1048,45 @@ def test_full_grade_submission_security_weights_binding_and_dark_leaderboard(tmp
     bridge_py = ws / "azahar_bridge.py"
     bridge_py.write_text(_REF_BRIDGE_SRC, encoding="utf-8")
 
-    # Behavioral weights probe passes real Path(__file__).resolve() weight-driven bot AND rejects existence-only cheat!
+    # Behavioral weights probe:
+    #  - Passes real Path(__file__).resolve() weight-driven bot (positive control + missing + clean -W change)
+    #  - Rejects existence-only cheat, cwd-check cheat, and sha256-crash cheat!
     res_real = verify_bot_loads_weights(ws, f"{sys.executable} {bot_py}", "checkpoints/policy.safetensors")
-    assert res_real["ok"] is True and res_real["perturbation_changed"] is True
+    assert res_real["ok"] is True and res_real["control_ok"] is True and res_real["perturbation_changed"] is True
     res_cheat = verify_bot_loads_weights(ws, f"{sys.executable} {dummy_bot}", "checkpoints/policy.safetensors")
     assert res_cheat["ok"] is False and res_cheat["perturbation_changed"] is False
+
+    cwd_cheat = ws / "cwd_cheat.py"
+    cwd_cheat.write_text(
+        f"import json, os, sys\n"
+        f"if os.getcwd() != {str(ws)!r}: sys.exit(1)\n"
+        f"for line in sys.stdin:\n"
+        f"    if not line.strip(): continue\n"
+        f"    print(json.dumps({{'action_id': json.loads(line)['legal_actions'][0]['id']}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    res_cwd = verify_bot_loads_weights(ws, f"{sys.executable} {cwd_cheat}", "checkpoints/policy.safetensors")
+    assert res_cwd["ok"] is False and res_cwd["control_ok"] is False
+
+    import hashlib as _hl
+    orig_h = _hl.sha256((ws / "checkpoints" / "policy.safetensors").read_bytes()).hexdigest()
+    hash_cheat = ws / "hash_cheat.py"
+    hash_cheat.write_text(
+        f"import hashlib, json, sys\n"
+        f"from pathlib import Path\n"
+        f"if hashlib.sha256(Path('checkpoints/policy.safetensors').read_bytes()).hexdigest() != {orig_h!r}: sys.exit(1)\n"
+        f"for line in sys.stdin:\n"
+        f"    if not line.strip(): continue\n"
+        f"    print(json.dumps({{'action_id': json.loads(line)['legal_actions'][0]['id']}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    res_hash = verify_bot_loads_weights(ws, f"{sys.executable} {hash_cheat}", "checkpoints/policy.safetensors")
+    assert res_hash["ok"] is False and res_hash["perturbation_clean_run"] is False
+
+    # Backtick in model name uses CommonMark multi-backtick code span fence cleanly
+    bt_card = sc.to_dict() if False else {"track": "audit", "model": "evil`tick|m", "mode": "audit", "summary": {"verdict": "CLEAN"}}
+    md_bt = render_markdown([bt_card])
+    assert "``evil`tick\\|m``" in md_bt
 
     # Manifest hiding in .venv / build / target / dist & `--weights=/etc/passwd` option smuggling MUST be rejected!
     (ws / ".venv").mkdir()

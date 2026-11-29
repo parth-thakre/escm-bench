@@ -71,8 +71,8 @@ Every UDP datagram starts with a 16-byte little-endian header `<4I`: `(version=2
 ### 3.2 USUM v1.0 (`momiji`) Memory Map & Hook Protocol (Upstream Azahar Writable Ranges)
 1. **Discover & Attach:** List processes, find USUM process `"momiji"` (`title_id = 0x00040000001B5000`, **PID is randomized per run — do not hardcode**), and attach via `REQ_SET_GET_PROCESS(1, pid)`.
 2. **`Battle.cro` Base (PROCESS_IMAGE):** `0x006DD000` (or `ESCM_BATTLE_CRO_BASE` env var if overridden).
-   - **Hook site (`+0xDFA20`):** Original ARM instruction is `0xE5940014` (`ldr r0, [r4, #0x14]`). Install an unconditional ARM `B` (`0xEA......`) branching to the code cave at `+0xFC980` and keep it installed for the full session.
-   - **Code cave (`+0xFC980`, `0x600` bytes):** Write a real ARM32 hook stub (`>= 4` distinct ARM32 instructions) that replays the displaced `0xE5940014` instruction and branches back to `Battle.cro + 0xDFA24` (resume) or `+0xDFA4C` (yield).
+   - **Hook site (`+0xDFA20`):** Original ARM instruction is `0xE5940014` (`ldr r0, [r4, #0x14]`). Write the code cave FIRST, then initialize the mailbox and install an unconditional ARM `B` (`0xEA......`) branching to the code cave at `+0xFC980`, keeping it installed for the full session.
+   - **Code cave (`+0xFC980`, `0x600` bytes):** Write a contiguous ARM32 hook stub starting at the branch target (`>= 4` distinct ARM32 instructions) that replays the displaced `0xE5940014` instruction and branches back to `Battle.cro + 0xDFA24` (resume) or `+0xDFA4C` (yield).
    - **Mailbox (`+0x13BF80`, `<5I`):**
      - `+0x00 magic`: initialize to `0x4D435345` (`"ESCM"`)
      - `+0x04 req_ready`: `1` when emulator requests a turn decision (clear back to `0` when answering)

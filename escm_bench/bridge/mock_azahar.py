@@ -321,14 +321,14 @@ class MockAzaharServer:
                 self.trailing_byte_errors += 1
             return None
         if ver != RPC_VERSION:
-            # Upstream Azahar replies with an empty packet on version mismatch
-            return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
+            # Upstream Azahar echoes the request header with payload_len=0 on version mismatch
+            return struct.pack("<4I", ver, req_id, req_type, 0)
         payload = pkt[16:]
 
         with self._lock:
             if req_type == REQ_PROCESS_LIST:
                 if len(payload) != 8:
-                    return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
+                    return struct.pack("<4I", ver, req_id, req_type, 0)
                 self.process_list_calls += 1
                 start, max_count = struct.unpack_from("<II", payload, 0)
                 sliced = self._process_entries[start : start + max_count]
@@ -339,7 +339,7 @@ class MockAzaharServer:
 
             if req_type == REQ_SET_GET_PROCESS:
                 if len(payload) != 8:
-                    return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
+                    return struct.pack("<4I", ver, req_id, req_type, 0)
                 op, pid = struct.unpack_from("<II", payload, 0)
                 if op == 0:
                     out = struct.pack("<I", self.active_pid)
@@ -351,12 +351,12 @@ class MockAzaharServer:
 
             if req_type == REQ_READ_MEMORY:
                 if len(payload) != 8:
-                    return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
+                    return struct.pack("<4I", ver, req_id, req_type, 0)
                 addr, size = struct.unpack_from("<II", payload, 0)
                 if size == 0 or size > self.max_read_chunk:
                     self.oversized_chunk_errors += 1
-                    # Matches upstream HandleReadMemory: returns empty/drops on > MAX_READ_SIZE
-                    return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
+                    # Matches upstream HandleReadMemory: returns early without sending a reply
+                    return None
                 if self.active_pid != self.usum_pid:
                     self.unattached_memory_errors += 1
                     return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
@@ -364,19 +364,20 @@ class MockAzaharServer:
                 reg = self._find_region(addr, size)
                 if reg is None:
                     self.unmapped_read_errors += 1
-                    return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
+                    # Matches upstream MemorySystem::ReadBlock: zero-filled bytes for unmapped reads
+                    return struct.pack("<4I", RPC_VERSION, req_id, req_type, size) + bytes(size)
                 off = addr - reg.base
                 data = bytes(reg.buf[off : off + size])
                 return struct.pack("<4I", RPC_VERSION, req_id, req_type, len(data)) + data
 
             if req_type == REQ_WRITE_MEMORY:
                 if len(payload) < 8:
-                    return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
+                    return struct.pack("<4I", ver, req_id, req_type, 0)
                 addr, size = struct.unpack_from("<II", payload, 0)
                 data = payload[8:]
                 if len(data) != size or size == 0 or size > self.max_write_chunk:
                     self.oversized_chunk_errors += 1
-                    return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
+                    return None
                 if self.active_pid != self.usum_pid:
                     self.unattached_memory_errors += 1
                     return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
@@ -397,8 +398,8 @@ class MockAzaharServer:
                 off = addr - reg.base
                 reg.buf[off : off + size] = data
                 mb_now = self._read_mailbox_unlocked()
-                # Atomic publication snapshot at exact moment resp_ready transitions 0 -> 1
-                if prev_resp == 0 and mb_now["resp_ready"] == 1:
+                # Freeze FIRST atomic publication snapshot per turn (cannot be overwritten by a second transition!)
+                if self._pub_snapshot is None and prev_resp == 0 and mb_now["resp_ready"] == 1:
                     self._pub_snapshot = {
                         "mailbox": mb_now,
                         "action": self._read_battle_ai_action_unlocked(),
@@ -407,4 +408,4 @@ class MockAzaharServer:
                     }
                 return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
 
-            return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
+            return struct.pack("<4I", ver, req_id, req_type, 0)

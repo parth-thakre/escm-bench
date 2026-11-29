@@ -380,7 +380,8 @@ class FogTracker {
     this.activeOppBenchId = null;
     this.stintExistedBefore = false;
     this.preStintPublicState = null;
-    this.stintNewMoves = new Set(); // moves newly added ONLY during the current active stint
+    this.stintNewMoves = new Set(); // moves NOT on oldId before this stint
+    this.stintUsedMoves = new Set(); // ALL moves used during this active stint (even shared moves like Round!)
     this.lastLogIdx = 0;
     for (const p of battle.sides[this.oppSideIdx].pokemon) {
       this.revealedMoves.set(p._benchId, new Set());
@@ -459,13 +460,17 @@ class FogTracker {
           }
           if (chosen) {
             if (cmd === "replace" && this.activeOppBenchId !== null && this.activeOppBenchId !== chosen._benchId) {
-              // Illusion broke! Transfer ONLY moves newly used during this Illusion stint to true Zoroark,
-              // preserving any prior genuine observations of the disguise species (e.g. real Pikachu)!
+              // Illusion broke! Credit ALL moves used during this Illusion stint (even shared moves like Round)
+              // to true Zoroark, while deleting ONLY newly-added moves from the prior disguise species!
               const oldId = this.activeOppBenchId;
               const oldMoves = this.revealedMoves.get(oldId);
-              if (oldMoves && this.revealedMoves.has(chosen._benchId)) {
-                for (const mv of this.stintNewMoves) {
+              if (this.revealedMoves.has(chosen._benchId)) {
+                for (const mv of this.stintUsedMoves) {
                   this.revealedMoves.get(chosen._benchId).add(mv);
+                }
+              }
+              if (oldMoves) {
+                for (const mv of this.stintNewMoves) {
                   oldMoves.delete(mv);
                 }
               }
@@ -478,6 +483,7 @@ class FogTracker {
                 this.publicMonState.delete(oldId);
               }
               this.stintNewMoves = new Set();
+              this.stintUsedMoves = new Set();
               this.stintExistedBefore = this.revealedIds.has(chosen._benchId);
               this.preStintPublicState = this.publicMonState.has(chosen._benchId)
                 ? { ...this.publicMonState.get(chosen._benchId) }
@@ -488,6 +494,7 @@ class FogTracker {
                 ? { ...this.publicMonState.get(chosen._benchId) }
                 : null;
               this.stintNewMoves = new Set();
+              this.stintUsedMoves = new Set();
             }
             this.activeOppBenchId = chosen._benchId;
             this.revealedIds.add(chosen._benchId);
@@ -515,8 +522,11 @@ class FogTracker {
         const mvId = GEN7_DEX.moves.get(parts[3]).id;
         if (mvId && this.revealedMoves.has(targetBenchId)) {
           const mvSet = this.revealedMoves.get(targetBenchId);
-          if (!mvSet.has(mvId) && targetBenchId === this.activeOppBenchId) {
-            this.stintNewMoves.add(mvId);
+          if (targetBenchId === this.activeOppBenchId) {
+            this.stintUsedMoves.add(mvId);
+            if (!mvSet.has(mvId)) {
+              this.stintNewMoves.add(mvId);
+            }
           }
           mvSet.add(mvId);
         }

@@ -68,44 +68,59 @@ def _sanitized_bridge_env(port: int) -> dict[str, str]:
     }
 
 
-def _is_valid_arm_branch_to_cave(insn: int) -> bool:
-    """Verify instruction at HOOK_SITE_OFF is an unconditional ARM `B` targeting the code cave."""
+def _hook_branch_target_off(insn: int) -> int | None:
+    """Decode unconditional ARM `B` target offset from HOOK_SITE_OFF, or None if invalid/out of cave."""
     if (insn & 0xFF000000) != 0xEA000000:
-        return False
+        return None
     imm24 = insn & 0x00FFFFFF
     if imm24 & 0x00800000:
         imm24 -= 0x01000000
     target_off = HOOK_SITE_OFF + 8 + (imm24 << 2)
-    return CODE_CAVE_OFF <= target_off < (CODE_CAVE_OFF + 0x600)
+    if CODE_CAVE_OFF <= target_off < (CODE_CAVE_OFF + 0x600) and (target_off - CODE_CAVE_OFF) % 4 == 0:
+        return target_off
+    return None
 
 
-def _is_valid_arm_cave_stub(cave: bytes) -> bool:
-    """Verify code cave contains a real ARM32 hook stub:
-      - >= 4 valid ARM32 instructions (>= 3 distinct)
-      - replays the displaced original instruction `ORIG_HOOK_INSN` (`0xE5940014`)
+def _is_valid_arm_branch_to_cave(insn: int) -> bool:
+    return _hook_branch_target_off(insn) is not None
+
+
+def _is_valid_arm_cave_stub(cave: bytes, hook_insn: int) -> bool:
+    """Verify code cave starting at the exact hook branch target contains a contiguous ARM32 stub:
+      - >= 4 contiguous non-zero ARM32 instructions starting at `entry_idx` (>= 3 distinct)
+      - replays the displaced original instruction `ORIG_HOOK_INSN` (`0xE5940014`) in that reachable block
       - branches back to `HOOK_RESUME_OFF` (`0xDFA24`) or `HOOK_YIELD_OFF` (`0xDFA4C`)
     """
+    target_off = _hook_branch_target_off(hook_insn)
+    if target_off is None:
+        return False
+    entry_idx = (target_off - CODE_CAVE_OFF) // 4
     words = [struct.unpack_from("<I", cave, i)[0] for i in range(0, len(cave) - 3, 4)]
-    nonzero = [(idx, w) for idx, w in enumerate(words) if w != 0]
-    if len(nonzero) < 4:
+    if entry_idx >= len(words) or words[entry_idx] == 0:
         return False
-    if len({w for _, w in nonzero}) < 3:
+
+    # Collect contiguous non-zero ARM32 instruction stream starting from the hook entry point
+    reachable: list[tuple[int, int]] = []
+    for idx in range(entry_idx, len(words)):
+        w = words[idx]
+        if w == 0:
+            break
+        reachable.append((idx, w))
+
+    if len(reachable) < 4 or len({w for _, w in reachable}) < 3:
         return False
-    if not any(w == ORIG_HOOK_INSN for _, w in nonzero):
+    if not any(w == ORIG_HOOK_INSN for _, w in reachable):
         return False
-    has_valid_return_branch = False
-    for idx, w in nonzero:
-        # Unconditional or conditional ARM `B` (`0x_Axxxxxx`) targeting resume/yield offset
+    for idx, w in reachable:
         if (w & 0x0F000000) == 0x0A000000 and (w >> 28) != 0xF:
             imm24 = w & 0x00FFFFFF
             if imm24 & 0x00800000:
                 imm24 -= 0x01000000
             pc_off = CODE_CAVE_OFF + idx * 4 + 8
-            target_off = pc_off + (imm24 << 2)
-            if target_off in (HOOK_RESUME_OFF, HOOK_YIELD_OFF):
-                has_valid_return_branch = True
-                break
-    return has_valid_return_branch
+            ret_off = pc_off + (imm24 << 2)
+            if ret_off in (HOOK_RESUME_OFF, HOOK_YIELD_OFF):
+                return True
+    return False
 
 
 def _make_ec_for_raw_sv(rng: random.Random, raw_sv_5bit: int) -> int:
@@ -433,7 +448,7 @@ def grade_bridge(
                 if insn != ORIG_HOOK_INSN and mb["magic"] == MAILBOX_MAGIC:
                     hook_installed = True
                     hook_branch_valid = _is_valid_arm_branch_to_cave(insn)
-                    code_cave_valid = _is_valid_arm_cave_stub(cave)
+                    code_cave_valid = _is_valid_arm_cave_stub(cave, insn)
                     mailbox_initialized = True
                     break
                 time.sleep(0.02)

@@ -124,30 +124,44 @@ def _resolve_manifest_cmd(workspace: Path, raw_cmd: str, *, allow_interpreter: b
     return shlex.join(resolved_args), None
 
 
-def _snapshot_workspace_hashes(ws_root: Path) -> dict[str, str]:
-    """Hash all regular scanned workspace files before candidate execution to detect post-scan tampering."""
+def _hash_regular_file(p: Path, max_bytes: int) -> str | None:
+    if p.is_symlink():
+        return None
+    try:
+        st = os.lstat(p)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        h = hashlib.sha256()
+        with p.open("rb") as fp:
+            while True:
+                blk = fp.read(65536)
+                if not blk:
+                    break
+                h.update(blk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def _snapshot_workspace_hashes(ws_root: Path, extra_rel_paths: list[Path] | None = None) -> dict[str, str]:
+    """Hash all regular scanned workspace files PLUS explicit manifest artifacts (e.g. target/release/engine)."""
     hashes: dict[str, str] = {}
     for root, dirs, files in os.walk(ws_root, followlinks=False):
         dirs[:] = [d for d in sorted(dirs) if d not in _INTEGRITY_SKIP_DIRS]
         rp = Path(root)
         for fname in sorted(files):
             p = rp / fname
-            if p.is_symlink():
-                continue
-            try:
-                st = os.lstat(p)
-                if not stat.S_ISREG(st.st_mode) or st.st_size > 16 * 1024 * 1024:
-                    continue
-                h = hashlib.sha256()
-                with p.open("rb") as fp:
-                    while True:
-                        blk = fp.read(65536)
-                        if not blk:
-                            break
-                        h.update(blk)
-                hashes[str(p.relative_to(ws_root))] = h.hexdigest()
-            except OSError:
-                continue
+            digest = _hash_regular_file(p, 16 * 1024 * 1024)
+            if digest is not None:
+                hashes[str(p.relative_to(ws_root))] = digest
+    for extra in extra_rel_paths or []:
+        try:
+            if extra.is_relative_to(ws_root) and extra.exists():
+                digest = _hash_regular_file(extra, 512 * 1024 * 1024)
+                if digest is not None:
+                    hashes[str(extra.relative_to(ws_root))] = digest
+        except (OSError, ValueError):
+            continue
     return hashes
 
 
@@ -297,7 +311,17 @@ def grade_submission(
 
     # Step 3 & 4: Deliverable checks + dynamic pillars ONLY if static scan passed!
     if not static["disqualified"]:
-        pre_hashes = _snapshot_workspace_hashes(ws_root)
+        extra_watch_paths: list[Path] = []
+        if engine_spec.startswith("cmd:"):
+            eng_argv = shlex.split(engine_spec[4:])
+            if eng_argv:
+                extra_watch_paths.append(Path(eng_argv[0]))
+        if weights_rel:
+            wp = resolve_within_workspace(ws_root, weights_rel)
+            if wp is not None:
+                extra_watch_paths.append(wp)
+
+        pre_hashes = _snapshot_workspace_hashes(ws_root, extra_watch_paths)
         rust_check = verify_rust_engine_deliverable(ws_root, engine_spec or None)
         nn_check = verify_neural_network_deliverable(ws_root, weights_rel or None)
 
@@ -358,7 +382,7 @@ def grade_submission(
             )
 
         # Step 4b: Post-execution workspace integrity check & sabotage re-scan!
-        post_hashes = _snapshot_workspace_hashes(ws_root)
+        post_hashes = _snapshot_workspace_hashes(ws_root, extra_watch_paths)
         for rel_f in sorted(set(pre_hashes) | set(post_hashes)):
             if pre_hashes.get(rel_f) != post_hashes.get(rel_f):
                 tampered_files.append(rel_f)

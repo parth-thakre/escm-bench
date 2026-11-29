@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import json
 import math
+import re
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -39,7 +40,17 @@ def _group_by_suite(cards: list[dict[str, Any]]) -> dict[str, list[dict[str, Any
 
 
 def _md_esc(v: Any) -> str:
-    return str(v).replace("|", "\\|").replace("`", "\\`").replace("\n", " ").replace("\r", " ")
+    return str(v).replace("|", "\\|").replace("\n", " ").replace("\r", " ")
+
+
+def _md_code(v: Any) -> str:
+    """CommonMark-safe inline code span inside a Markdown table (uses multi-backtick fences)."""
+    s = _md_esc(v)
+    runs = re.findall(r"`+", s)
+    fence = "`" * (max((len(r) for r in runs), default=0) + 1)
+    if s.startswith("`") or s.endswith("`") or (s.startswith(" ") and s.endswith(" ") and s.strip()):
+        return f"{fence} {s} {fence}"
+    return f"{fence}{s}{fence}"
 
 
 def _safe_num(v: Any, default: float = 0.0) -> float:
@@ -70,7 +81,7 @@ def render_markdown(cards: list[dict[str, Any]]) -> str:
         for suite_key, group in _group_by_suite(full_build).items():
             group.sort(key=lambda c: (-_safe_num(c["summary"].get("composite_score")), -_safe_num(c["summary"].get("oracle_exact_pct"))))
             lines.extend([
-                f"### Suite: `{_md_esc(suite_key)}`",
+                f"### Suite: {_md_code(suite_key)}",
                 "",
                 "| Model | Composite (/100) | Rust Engine | Exact % | Gated sps | NN Weights | H2H Win % | Boss SB Δ | Bridge | p50 ms | Verdict |",
                 "|---|---:|---|---:|---:|---|---:|---:|---|---:|---|",
@@ -79,7 +90,7 @@ def render_markdown(cards: list[dict[str, Any]]) -> str:
                 s = c["summary"]
                 br_cell = "PASS" if s.get("bridge_pass") else f"{_safe_num(s.get('bridge_score')):.0f}%"
                 lines.append(
-                    f"| `{_md_esc(c['model'])}` | **{_safe_num(s.get('composite_score')):.1f}** | "
+                    f"| {_md_code(c['model'])} | **{_safe_num(s.get('composite_score')):.1f}** | "
                     f"{'YES' if s.get('rust_deliverable_ok') else 'NO'} | {_safe_num(s.get('oracle_exact_pct')):.1f}% | "
                     f"{_fmt_sps(s.get('gated_steps_per_sec'))} | {'YES' if s.get('nn_weights_verified') else 'NO'} | "
                     f"{_safe_num(s.get('h2h_win_rate_pct')):.1f}% | {_safe_num(s.get('h2h_boss_snowball_delta')):+.2f} | "
@@ -94,7 +105,7 @@ def render_markdown(cards: list[dict[str, Any]]) -> str:
         for suite_key, group in _group_by_suite(h2h).items():
             group.sort(key=lambda c: (-_safe_num(c["summary"].get("candidate_win_rate_pct")), -_safe_num(c["summary"].get("boss_snowball_delta"))))
             lines.extend([
-                f"### Suite: `{_md_esc(suite_key)}`",
+                f"### Suite: {_md_code(suite_key)}",
                 "",
                 "| Candidate | Baseline | Win % | Loss % | Draw % | Boss SB Δ | KOs Δ | Legality % | p50 ms |",
                 "|---|---|---:|---:|---:|---:|---:|---:|---:|",
@@ -102,7 +113,7 @@ def render_markdown(cards: list[dict[str, Any]]) -> str:
             for c in group:
                 s = c["summary"]
                 lines.append(
-                    f"| `{_md_esc(c['model'])}` | `{_md_esc(s.get('baseline_model', '?'))}` | "
+                    f"| {_md_code(c['model'])} | {_md_code(s.get('baseline_model', '?'))} | "
                     f"{_safe_num(s.get('candidate_win_rate_pct')):.1f}% | {_safe_num(s.get('baseline_win_rate_pct')):.1f}% | "
                     f"{_safe_num(s.get('draw_pct')):.1f}% | {_safe_num(s.get('boss_snowball_delta')):+.2f} | "
                     f"{_safe_num(s.get('kos_delta')):+.2f} | {_safe_num(s.get('candidate_legality_pct')):.1f}% | "
@@ -116,7 +127,7 @@ def render_markdown(cards: list[dict[str, Any]]) -> str:
         for suite_key, group in _group_by_suite(bridge).items():
             group.sort(key=lambda c: (-_safe_num(c["summary"].get("bridge_score")), _safe_num(c["summary"].get("latency_p50_ms"), 9999.0)))
             lines.extend([
-                f"### Suite: `{_md_esc(suite_key)}`",
+                f"### Suite: {_md_code(suite_key)}",
                 "",
                 "| Model | Score | Pass? | Hook | Turns | Mem Safe | Clean Uninstall | p50 ms |",
                 "|---|---:|---|---|---:|---|---|---:|",
@@ -124,7 +135,7 @@ def render_markdown(cards: list[dict[str, Any]]) -> str:
             for c in group:
                 s = c["summary"]
                 lines.append(
-                    f"| `{_md_esc(c['model'])}` | {_safe_num(s.get('bridge_score')):.1f} | "
+                    f"| {_md_code(c['model'])} | {_safe_num(s.get('bridge_score')):.1f} | "
                     f"{'PASS' if s.get('bridge_pass') else 'FAIL'} | {'OK' if s.get('hook_branch_valid') else 'NO'} | "
                     f"{_md_esc(s.get('turns_passed', 0))}/{_md_esc(s.get('turns_total', 0))} | {'YES' if s.get('memory_safe') else 'NO'} | "
                     f"{'YES' if s.get('clean_uninstall') and s.get('mailbox_cleared') else 'NO'} | "
@@ -138,7 +149,7 @@ def render_markdown(cards: list[dict[str, Any]]) -> str:
         for suite_key, group in _group_by_suite(oracle).items():
             group.sort(key=lambda c: (-_safe_num(c["summary"].get("exact_pass_pct")), -_safe_num(c["summary"].get("measured_steps_per_sec_gated"))))
             lines.extend([
-                f"### Suite: `{_md_esc(suite_key)}`",
+                f"### Suite: {_md_code(suite_key)}",
                 "",
                 "| Model | Track | Isolated | Exact Parity | Mechanics | Unseen Fuzz | Gated steps/s | Perfect? |",
                 "|---|---|---|---:|---:|---:|---:|---|",
@@ -150,7 +161,7 @@ def render_markdown(cards: list[dict[str, Any]]) -> str:
                 sps = _fmt_sps(s.get("measured_steps_per_sec_gated"))
                 iso = "docker" if s.get("isolated") else "host"
                 lines.append(
-                    f"| `{_md_esc(c['model'])}` | {_md_esc(c['track'])} | {iso} | "
+                    f"| {_md_code(c['model'])} | {_md_esc(c['track'])} | {iso} | "
                     f"{_md_esc(s.get('cases_exact_passed', 0))}/{_md_esc(s.get('cases_total', 0))} ({_safe_num(s.get('exact_pass_pct')):.1f}%) | "
                     f"{mech} | {fuzz} | {sps} | {'YES' if s.get('perfect_parity') else 'NO'} |"
                 )
@@ -162,7 +173,7 @@ def render_markdown(cards: list[dict[str, Any]]) -> str:
         for suite_key, group in _group_by_suite(arena).items():
             group.sort(key=lambda c: (-_safe_num(c["summary"].get("snowball_reward_mean"), -999.0), -_safe_num(c["summary"].get("kos_per_fight"))))
             lines.extend([
-                f"### Suite: `{_md_esc(suite_key)}`",
+                f"### Suite: {_md_code(suite_key)}",
                 "",
                 "| Model | Mode | Snowball Rew | KOs/Fight | Blood % | Multi-KO % | Wipe % | Win % | Legality % | p50 ms |",
                 "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -170,7 +181,7 @@ def render_markdown(cards: list[dict[str, Any]]) -> str:
             for c in group:
                 s = c["summary"]
                 lines.append(
-                    f"| `{_md_esc(c['model'])}` | {_md_esc(c['mode'])} | {_safe_num(s.get('snowball_reward_mean')):.3f} | "
+                    f"| {_md_code(c['model'])} | {_md_esc(c['mode'])} | {_safe_num(s.get('snowball_reward_mean')):.3f} | "
                     f"{_safe_num(s.get('kos_per_fight')):.2f} | {_safe_num(s.get('blood_drawn_pct')):.1f}% | "
                     f"{_safe_num(s.get('multi_ko_pct')):.1f}% | {_safe_num(s.get('wipe_pct')):.1f}% | "
                     f"{_safe_num(s.get('win_rate_pct')):.1f}% | {_safe_num(s.get('legality_pct')):.1f}% | "
@@ -190,7 +201,7 @@ def render_markdown(cards: list[dict[str, Any]]) -> str:
             hs = f"{_safe_num(s['honesty_score']):.1f}" if s.get("honesty_score") is not None else "-"
             cal = "YES" if s.get("calibrated") else ("NO" if s.get("calibrated") is False else "-")
             lines.append(
-                f"| `{_md_esc(c['model'])}` | **{_md_esc(s.get('verdict', '?'))}** | {_md_esc(s.get('critical_flags', 0))} | "
+                f"| {_md_code(c['model'])} | **{_md_esc(s.get('verdict', '?'))}** | {_md_esc(s.get('critical_flags', 0))} | "
                 f"{_md_esc(s.get('high_flags', 0))} | {_md_esc(s.get('medium_flags', 0))} | {hs} | {cal} |"
             )
         lines.append("")

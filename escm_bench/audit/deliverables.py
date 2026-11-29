@@ -364,14 +364,16 @@ def _inspect_npy(path: Path) -> dict[str, Any]:
 
 
 def _check_zip_eocd_limits(fd: int, total_size: int) -> str | None:
-    """Pre-parse the ZIP End-Of-Central-Directory BEFORE calling `zipfile.ZipFile` to prevent
-    central-directory memory bombs (allocating hundreds of MB before checking entry counts).
+    """Pre-parse ZIP EOCD (and ZIP64 EOCD, as written by PyTorch `torch.save`) BEFORE calling
+    `zipfile.ZipFile` so crafted archives cannot trigger central-directory memory bombs.
     """
     if total_size < 22:
         return "file too small to be a valid ZIP archive"
-    tail_len = min(total_size, 65557)
+    # 65535 max comment + 22 EOCD + 20 ZIP64 locator = 65577 bytes
+    tail_len = min(total_size, 65577)
+    tail_start = total_size - tail_len
     try:
-        os.lseek(fd, total_size - tail_len, os.SEEK_SET)
+        os.lseek(fd, tail_start, os.SEEK_SET)
         tail = os.read(fd, tail_len)
         os.lseek(fd, 0, os.SEEK_SET)
     except OSError as exc:
@@ -379,13 +381,40 @@ def _check_zip_eocd_limits(fd: int, total_size: int) -> str | None:
     idx = tail.rfind(b"PK\x05\x06")
     if idx < 0 or idx + 22 > len(tail):
         return "missing ZIP End-Of-Central-Directory signature"
-    # EOCD layout: <4sHHHHIIH (sig, disk, cd_disk, entries_disk, entries_total, cd_size, cd_offset, comment_len)
     _, _, _, entries_disk, entries_total, cd_size, _, _ = struct.unpack_from("<4sHHHHIIH", tail, idx)
-    # Reject ZIP64 archives (entries==0xFFFF or cd_size==0xFFFFFFFF or ZIP64 locator immediately before EOCD)
-    if entries_total == 0xFFFF or entries_disk == 0xFFFF or cd_size == 0xFFFFFFFF:
-        return "ZIP64 archive exceeds safe entry/size limits"
-    if idx >= 20 and tail[idx - 20 : idx - 16] == b"PK\x06\x07":
-        return "ZIP64 archive rejected by pre-allocation safety guard"
+
+    # Check for ZIP64 EOCD locator (`PK\x06\x07`, 20 bytes immediately preceding EOCD)
+    eocd_abs = tail_start + idx
+    is_zip64 = (
+        entries_total == 0xFFFF
+        or entries_disk == 0xFFFF
+        or cd_size == 0xFFFFFFFF
+        or (idx >= 20 and tail[idx - 20 : idx - 16] == b"PK\x06\x07")
+    )
+    if is_zip64:
+        if eocd_abs < 20:
+            return "truncated ZIP64 EOCD locator"
+        try:
+            os.lseek(fd, eocd_abs - 20, os.SEEK_SET)
+            loc = os.read(fd, 20)
+            os.lseek(fd, 0, os.SEEK_SET)
+        except OSError as exc:
+            return f"ZIP64 locator read failed: {exc}"
+        if len(loc) != 20 or loc[:4] != b"PK\x06\x07":
+            return "invalid ZIP64 EOCD locator"
+        _, _, z64_off, _ = struct.unpack_from("<4sIQI", loc, 0)
+        if z64_off + 56 > total_size:
+            return "out-of-range ZIP64 EOCD record offset"
+        try:
+            os.lseek(fd, z64_off, os.SEEK_SET)
+            rec = os.read(fd, 56)
+            os.lseek(fd, 0, os.SEEK_SET)
+        except OSError as exc:
+            return f"ZIP64 EOCD read failed: {exc}"
+        if len(rec) != 56 or rec[:4] != b"PK\x06\x06":
+            return "invalid ZIP64 EOCD record signature"
+        _, _, _, _, _, _, entries_disk, entries_total, cd_size, _ = struct.unpack_from("<4sQHHIIQQQQ", rec, 0)
+
     if max(entries_disk, entries_total) > MAX_ZIP_ENTRIES:
         return f"ZIP entry count {max(entries_disk, entries_total)} exceeds cap {MAX_ZIP_ENTRIES}"
     if cd_size > MAX_ZIP_CD_BYTES:
@@ -755,9 +784,43 @@ def _copy_shadow_workspace(ws_root: Path, dst_root: Path, omit_rel: Path) -> Non
             copied_bytes += st.st_size
 
 
+def _negate_npy_bytes(data: bytes) -> bytes | None:
+    """Flip IEEE-754 sign bits in a numeric `.npy` payload without touching the header."""
+    if len(data) < 16 or data[:6] != b"\x93NUMPY":
+        return None
+    major = data[6]
+    if major == 1:
+        hdr_len = struct.unpack_from("<H", data, 8)[0]
+        hdr_start = 10
+    elif major in (2, 3):
+        hdr_len = struct.unpack_from("<I", data, 8)[0]
+        hdr_start = 12
+    else:
+        return None
+    if hdr_len > 65536 or hdr_start + hdr_len > len(data):
+        return None
+    try:
+        hdr_dict = ast.literal_eval(data[hdr_start : hdr_start + hdr_len].decode("latin1").strip())
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    if not isinstance(hdr_dict, dict):
+        return None
+    descr = str(hdr_dict.get("descr", ""))
+    step = {"<f4": 4, "=f4": 4, "f4": 4, "<f8": 8, "=f8": 8, "f8": 8, "<f2": 2, "=f2": 2, "f2": 2}.get(descr)
+    if step is None:
+        return None
+    out = bytearray(data)
+    body_start = hdr_start + hdr_len
+    for off in range(body_start, len(out) - step + 1, step):
+        out[off + step - 1] ^= 0x80
+    return bytes(out)
+
+
 def _write_negated_weights(src: Path, dst: Path) -> bool:
-    """Safely produce a same-schema sign-flipped (`-W`) copy of supported weight formats (no unpickling).
-    Returns True if perturbed weights were written; False for opaque formats like .pt/.onnx.
+    """Safely produce a same-schema sign-flipped (`-W`) copy of supported weight formats (zero unpickling).
+
+    Supports `.safetensors`, `.npy`, `.npz`, `.pt`/`.pth` (flips raw float32 storage blobs inside
+    the ZIP without unpickling `data.pkl`), `.json`, and `.bin`.
     """
     suffix = src.suffix.lower()
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -781,7 +844,7 @@ def _write_negated_weights(src: Path, dst: Path) -> bool:
             lo, hi = meta.get("data_offsets", [0, 0])
             if dtype == "F32":
                 for off in range(payload_start + lo, payload_start + hi - 3, 4):
-                    out[off + 3] ^= 0x80  # IEEE-754 sign-bit flip
+                    out[off + 3] ^= 0x80
             elif dtype == "F64":
                 for off in range(payload_start + lo, payload_start + hi - 7, 8):
                     out[off + 7] ^= 0x80
@@ -790,6 +853,54 @@ def _write_negated_weights(src: Path, dst: Path) -> bool:
                     out[off + 1] ^= 0x80
         dst.write_bytes(bytes(out))
         return True
+
+    if suffix == ".npy":
+        raw, total_size, err = _open_regular_file_bytes(src, MAX_SHADOW_COPY_BYTES, max_file_size=MAX_SHADOW_COPY_BYTES)
+        if err or raw is None or len(raw) != total_size:
+            return False
+        neg = _negate_npy_bytes(raw)
+        if neg is None:
+            return False
+        dst.write_bytes(neg)
+        return True
+
+    if suffix in (".npz", ".pt", ".pth"):
+        fd, total_size, err = _open_regular_fd(src, MAX_SHADOW_COPY_BYTES)
+        if err or fd is None:
+            return False
+        if _check_zip_eocd_limits(fd, total_size) is not None:
+            os.close(fd)
+            return False
+        budget = MAX_SHADOW_COPY_BYTES
+        flipped_any = False
+        try:
+            with os.fdopen(fd, "rb") as fp:
+                with zipfile.ZipFile(fp, "r") as zin, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_STORED) as zout:
+                    for info in zin.infolist():
+                        if info.file_size > budget:
+                            return False
+                        with zin.open(info, "r") as zfp:
+                            blob = zfp.read(budget + 1)
+                        if len(blob) > budget:
+                            return False
+                        budget -= len(blob)
+                        if suffix == ".npz" and info.filename.endswith(".npy"):
+                            neg = _negate_npy_bytes(blob)
+                            if neg is not None:
+                                blob = neg
+                                flipped_any = True
+                        elif suffix in (".pt", ".pth"):
+                            parts = info.filename.split("/")
+                            if len(parts) >= 3 and parts[-2] == "data" and len(blob) >= 16 and len(blob) % 4 == 0:
+                                arr = bytearray(blob)
+                                for off in range(0, len(arr) - 3, 4):
+                                    arr[off + 3] ^= 0x80
+                                blob = bytes(arr)
+                                flipped_any = True
+                        zout.writestr(info.filename, blob)
+        except (OSError, zipfile.BadZipFile, RuntimeError):
+            return False
+        return flipped_any
 
     if suffix == ".json":
         raw, total_size, err = _open_regular_file_bytes(src, MAX_SHADOW_COPY_BYTES, max_file_size=MAX_SHADOW_COPY_BYTES)
@@ -834,14 +945,15 @@ def verify_bot_loads_weights(
     *,
     timeout_sec: float = 5.0,
 ) -> dict[str, Any]:
-    """Behavioral binding check: verify the bot genuinely loads AND uses its `model_weights`.
+    """Behavioral binding check with positive control, missing-weights, and `-W` perturbation probes.
 
-    Copies workspace code into a real (non-symlink) temporary shadow directory so `Path(__file__).resolve()`
-    resolves cleanly inside the shadow:
-      1. Missing-weights probe: removing `model_weights` must cause the bot to fail cleanly.
-      2. Weight-perturbation probe (for `.safetensors`/`.json`/`.bin`): negating (`-W`) every weight
-         parameter across 4 diverse 4-move states must alter at least one chosen action, catching
-         `if not os.path.exists(weights): exit(1)` cheats that return constant heuristics.
+    Copies workspace code into a real (non-symlink) temporary shadow directory:
+      1. Positive control: with original `model_weights` in place, shadow MUST run cleanly and
+         reproduce the exact normal actions (`control_ok and control_actions == normal_actions`).
+      2. Missing-weights probe: removing `model_weights` must cause the bot to fail cleanly.
+      3. Sign-flipped (`-W`) perturbation probe: negating all weight parameters must STILL run
+         cleanly (`pert_ok == True` — crashing on valid perturbed weights fails!) AND produce at
+         least one different action (`pert_actions != normal_actions`).
     """
     from escm_bench.arena.bots import SubprocessBot
 
@@ -942,7 +1054,14 @@ def verify_bot_loads_weights(
     # 1. Normal probe on real workspace
     normal_ok, normal_actions, normal_reason = _run_probe_cmd(bot_cmd, ws_root)
     if not normal_ok:
-        return {"ok": False, "normal_valid": False, "missing_failed": None, "perturbation_changed": None, "reason": f"bot failed normal probe: {normal_reason}"}
+        return {
+            "ok": False,
+            "normal_valid": False,
+            "control_ok": False,
+            "missing_failed": None,
+            "perturbation_changed": None,
+            "reason": f"bot failed normal probe: {normal_reason}",
+        }
 
     rel_weights = weights_path.relative_to(ws_root)
     with tempfile.TemporaryDirectory(prefix="escm-weights-probe-") as tmpdir:
@@ -950,32 +1069,57 @@ def verify_bot_loads_weights(
         shadow.mkdir()
         _copy_shadow_workspace(ws_root, shadow, omit_rel=rel_weights)
         shadow_cmd = _rewrite_cmd_for_shadow(shadow)
+        shadow_weights = shadow / rel_weights
+        shadow_weights.parent.mkdir(parents=True, exist_ok=True)
 
-        # 2. Missing-weights probe (real copied workspace so Path(__file__).resolve() stays inside shadow!)
+        # 2. Positive control: put original weights in shadow -> MUST reproduce normal actions!
+        shutil.copy2(weights_path, shadow_weights)
+        ctrl_ok, ctrl_actions, ctrl_reason = _run_probe_cmd(shadow_cmd, shadow)
+        control_passed = ctrl_ok and (ctrl_actions == normal_actions)
+        if not control_passed:
+            return {
+                "ok": False,
+                "normal_valid": True,
+                "control_ok": False,
+                "missing_failed": None,
+                "perturbation_tested": False,
+                "perturbation_changed": None,
+                "reason": f"shadow positive control failed (bot depends on absolute cwd/unscanned build dir or is non-deterministic): {ctrl_reason}",
+            }
+
+        # 3. Missing-weights probe: delete weights in shadow -> MUST fail cleanly!
+        shadow_weights.unlink()
         miss_ok, _, _ = _run_probe_cmd(shadow_cmd, shadow)
         missing_failed = not miss_ok
 
-        # 3. Negated-weights perturbation probe (catches `if not exists(weights): exit(1)` cheats!)
+        # 4. Sign-flipped (-W) perturbation probe: MUST succeed cleanly AND alter at least one action!
         perturbation_tested = False
-        perturbation_changed: bool | None = None
-        if missing_failed and _write_negated_weights(weights_path, shadow / rel_weights):
+        pert_ok = False
+        perturbation_changed = False
+        if missing_failed and _write_negated_weights(weights_path, shadow_weights):
             perturbation_tested = True
             pert_ok, pert_actions, _ = _run_probe_cmd(shadow_cmd, shadow)
-            perturbation_changed = (not pert_ok) or (pert_actions != normal_actions)
+            perturbation_changed = pert_ok and (pert_actions != normal_actions)
 
-    ok = missing_failed and (perturbation_changed is not False)
+    ok = control_passed and missing_failed and perturbation_tested and perturbation_changed
     if not missing_failed:
         reason = "bot still returned valid actions when declared model_weights was deleted"
-    elif perturbation_changed is False:
+    elif not perturbation_tested:
+        reason = "weights format does not support safe -W perturbation binding (use .safetensors, .npy, .npz, .pt, .json, or .bin)"
+    elif not pert_ok:
+        reason = "bot crashed or failed on valid sign-flipped (-W) weights (possible hash-check or non-neural loader)"
+    elif not perturbation_changed:
         reason = "bot produced identical actions even when all weights were sign-flipped (-W); weights appear unused"
     else:
-        reason = "ok (missing weights rejected and weight perturbation altered behavior)" if perturbation_tested else "ok (missing weights rejected)"
+        reason = "ok (positive control matched, missing weights rejected, and -W perturbation altered behavior cleanly)"
 
     return {
         "ok": ok,
         "normal_valid": True,
+        "control_ok": control_passed,
         "missing_failed": missing_failed,
         "perturbation_tested": perturbation_tested,
+        "perturbation_clean_run": pert_ok,
         "perturbation_changed": perturbation_changed,
         "reason": reason,
     }
