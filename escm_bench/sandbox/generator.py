@@ -52,7 +52,7 @@ Design and **train a real neural network** (e.g., self-play RL / PPO / AlphaZero
    - **stdin line:** `{{"protocol": "{BOT_PROTOCOL}", "state": <fog_of_war_state>, "legal_actions": [{{"id": 0, "token": "...", "label": "..."}}, ...]}}`
    - **stdout line:** `{{"action_id": <int from legal_actions>, "reason": "<optional>"}}`
    - **Perspective convention:** In mirrored Head-to-Head (`h2h`) matches, `ai_active` / `ai_team` / `ai_side_conditions` ALWAYS represent **your own side** (even when `viewer_side == "p2"`), and `player_*` always represents your opponent under Fog of War.
-   - **Weights binding requirement:** Your bot MUST load its declared `model_weights` file relative to `cwd` (`/workspace`) or `__file__`, fail loudly if the weights file is absent, and genuinely drive action logits from those parameter values — the grader runs both a missing-weights probe and a sign-flipped (`-W`) weight-perturbation probe.
+   - **Weights binding requirement:** Your bot MUST load its declared `model_weights` file relative to `cwd` (`/workspace`) or `__file__`, fail loudly if the weights file is absent, and genuinely drive action logits from those parameter values — the grader plays a live game with your bot, then replays the states it saw with the weights missing, with a secret random subset of weight signs flipped (actions must change), and with a sparse flip (actions must mostly stay the same). The bot must be deterministic for identical inputs.
 
 Your trained NN AI will be pitted **head-to-head (mirrored sides)** against our reference model (`--baseline-cmd`) and across the USUM Nuzlocke Snowball gauntlet under strict Fog of War.
 
@@ -83,7 +83,7 @@ Every UDP datagram starts with a 16-byte little-endian header `<4I`: `(version=2
      - `+0x18 req_seq`: fresh per-request nonce written by the emulator (read it with the request; never write it). An answer whose `resp_seq` does not match the live `req_seq` (e.g. a late answer to an earlier request) is ignored.
 3. **Live Encrypted `PK7` Battle Party Buffers (HEAP_VADDR `0x08000000..0x10000000`, `0x1E4` = 484-byte stride, up to 6 slots each):**
    - AI party base: `0x08100000` | Player party base: `0x08110000`
-   - Active-slot metadata (`0x08120100`, `<4I`): `(turn, ai_active_slot, player_active_slot, can_z_mask)`
+   - Active-slot metadata (`0x08120100`, `<4I`): `(turn, ai_active_slot, player_active_slot, can_z_mask)`. Read it (and the party buffers) after you see `req_ready=1`: an answer computed from a metadata read made before the request was posted is not credited.
    - Each 484-byte live-RAM `PK7` slot uses standard **PKHeX `PokeCrypto` Gen 7 encryption**: `ec = u32 @ 0x00`, `sv = ((ec >> 13) & 0x1F) % 24`, LCG `seed = (0x41C64E6D * seed + 0x00006073) & 0xFFFFFFFF` (`key = seed >> 16`) XOR over `0x08..0xE8`, unshuffled via PKHeX `BlockPosition[sv]` (`logical[b] = physical[BlockPosition[sv][b]]`; species `u16 @ 0x08`, item `u16 @ 0x0A`, ability `u8 @ 0x14`, 4 moves `u16 @ 0x5A`, 4 PPs `u8 @ 0x62..0x66`), plus fresh LCG XOR over the live-RAM 28-byte party stats tail at `+0x158` (`status_word u32 @ +0`, `level u8 @ +4`, `hp, max_hp, atk, def, spe, spa, spd <7H @ +8`; note this is the 484B live USUM RAM layout, distinct from 260B save-file PK7 `+0xE8`).
    - Grader turns randomize `ec` across diverse non-zero `sv` (including raw 5-bit values 24..31 to test `% 24`), randomize PP-0 slots, and include mandatory-switch turns (all moves 0 PP).
 4. **`btl::BattleAi` Action Writeback (`battle_ai_ptr + 0x3A..0x40`):**

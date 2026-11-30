@@ -398,6 +398,10 @@ def _untrained_init_verdict(tensors: list[tuple[list[int] | None, list[float]]])
     matched = 0
     example: dict[str, Any] | None = None
     for shape, vals in tensors[:64]:
+        if shape and len(shape) == 2 and shape[1] > 0 and shape[0] >= 8 * shape[1]:
+            # Embedding-shaped ([vocab, dim], vocab >= 8x dim): PyTorch inits nn.Embedding N(0, 1) and only the rows
+            # of tokens seen in training move, so an honestly trained species/move table still looks like init.
+            continue
         finite = [v for v in vals[:INIT_CHECK_MAX_ELEMS_PER_TENSOR] if math.isfinite(v)]
         if len(finite) < INIT_CHECK_MIN_ELEMS:
             continue

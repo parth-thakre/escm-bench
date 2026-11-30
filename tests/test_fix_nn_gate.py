@@ -631,3 +631,18 @@ def test_live_probe_fails_closed_without_referee(tmp_path: Path) -> None:
     bot.write_text(_TANH_BOT.replace("{depth}", "0"), encoding="utf-8")
     res = D.verify_bot_loads_weights(ws, f"{sys.executable} {bot}", WEIGHTS_REL, probe_seed=5, referee_cmd=str(tmp_path / "no_referee"))
     assert res["ok"] is False and "could not run" in res["reason"], res
+
+
+def test_mostly_untouched_embedding_table_is_not_judged_untrained(tmp_path: Path) -> None:
+    """Council round 1 (Opus): nn.Embedding(800, 16) is N(0, 1) at init and only rows seen in training move."""
+    rng = random.Random(8)
+    emb = [rng.gauss(0.0, 1.0) for _ in range(800 * 16)]
+    for row in range(40):
+        for j in range(16):
+            emb[row * 16 + j] += rng.gauss(0.0, 0.4) + 0.3
+    small = [math.sin(i * 0.37) * 0.3 + rng.gauss(0, 0.05) for i in range(16 * 32)]
+    ws = _make_ws(tmp_path)
+    _write_st(ws / "m.safetensors", {"species_emb.weight": ([800, 16], emb, "F32"), "fc1.weight": ([32, 16], small, "F32")})
+    res = D.verify_neural_network_deliverable(ws, "m.safetensors")
+    assert res["ok"] is True, res
+    assert res["init_check"]["untrained_init"] is False
