@@ -306,6 +306,9 @@ function publicHpPct(hp, maxhp) {
  * Filter raw Showdown log to a given side's legal perspective ("p1" or "p2"):
  * - For `|split|<viewerSide>`, keep the private line (next line) and skip the public line.
  * - For `|split|<oppSide>`, skip the private exact-HP line and keep ONLY the public % line.
+ * - Always drop `|debug|` and `|raw|` lines. The Custom Game format runs with debug on, and
+ *   those lines carry simulator internals (event callbacks, success chances, item/ability
+ *   handlers) that a real Showdown client never shows to a player.
  */
 function maskOppExactHp(line, oppSideTag) {
   const parts = line.split("|");
@@ -344,6 +347,10 @@ function parseHpStatusField(field) {
   };
 }
 
+function isHiddenFromPlayers(line) {
+  return line.startsWith("|debug|") || line === "|debug" || line.startsWith("|raw|") || line === "|raw";
+}
+
 function filterLogForSide(rawLog, viewerSideTag, fogOfWar) {
   const oppSideTag = viewerSideTag === "p1" ? "p2" : "p1";
   const out = [];
@@ -351,14 +358,15 @@ function filterLogForSide(rawLog, viewerSideTag, fogOfWar) {
     const line = rawLog[i];
     if (!line || !line.startsWith("|")) continue;
     if (line.startsWith("|t:")) continue;
+    if (isHiddenFromPlayers(line)) continue;
     if (line.startsWith("|split|")) {
       const targetSide = line.slice("|split|".length).trim();
       const privLine = rawLog[i + 1] || "";
       const pubLine = rawLog[i + 2] || "";
       if (!fogOfWar || targetSide === viewerSideTag) {
-        if (privLine.startsWith("|")) out.push(privLine);
+        if (privLine.startsWith("|") && !isHiddenFromPlayers(privLine)) out.push(privLine);
       } else {
-        if (pubLine.startsWith("|")) out.push(maskOppExactHp(pubLine, oppSideTag));
+        if (pubLine.startsWith("|") && !isHiddenFromPlayers(pubLine)) out.push(maskOppExactHp(pubLine, oppSideTag));
       }
       i += 2;
       continue;

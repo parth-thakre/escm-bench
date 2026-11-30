@@ -120,10 +120,28 @@ function tokenToShowdownChoice(battle, sideIdx, tok) {
   throw new Error(`Unsupported token: ${tok}`);
 }
 
+/**
+ * Normalize a slice of Showdown's battle log into the `events` tier.
+ *
+ * - Drops presentation-only commands, plus `debug` and `raw`. The Custom Game format runs with
+ *   debug on, so `|debug|` carries simulator-internal strings (callback names, success chances)
+ *   that no candidate engine should have to reproduce; `|raw|` is HTML chrome (rule banners).
+ * - `|split|<side>` is followed by exactly two lines: the secret (exact HP, as seen by that side
+ *   and by the omniscient channel) and the public copy (HP as a percentage). We keep ONLY the
+ *   secret line, so every event appears once and the events tier is the omniscient view.
+ *   A shared line is empty when Showdown has no public variant; it is skipped either way.
+ */
 function normalizeEvents(lines) {
-  const drop = new Set(["", "t:", "upkeep", "-message", "-hint", "-anim", "gametype", "gen", "tier", "rule", "player", "teamsize", "start"]);
+  const drop = new Set(["", "t:", "upkeep", "-message", "-hint", "-anim", "gametype", "gen", "tier", "rule", "player", "teamsize", "start", "debug", "raw"]);
   const out = [];
-  for (const raw of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    let raw = lines[i];
+    if (typeof raw !== "string") continue;
+    if (raw.startsWith("|split|")) {
+      // Keep the secret (omniscient) line, skip the public copy.
+      raw = typeof lines[i + 1] === "string" ? lines[i + 1] : "";
+      i += 2;
+    }
     if (!raw.startsWith("|")) continue;
     const parts = raw.slice(1).split("|");
     const cmd = parts[0];
