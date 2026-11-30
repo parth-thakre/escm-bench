@@ -14,7 +14,13 @@ from pathlib import Path
 from typing import Any
 
 from escm_bench.arena.bots import SubprocessBot, TrainerBot
-from escm_bench.arena.runner import CandidateBotError, ShowdownArenaRunner, _percentile
+from escm_bench.arena.runner import (
+    BaselineUnavailableError,
+    CandidateBotError,
+    ShowdownArenaRunner,
+    _percentile,
+    charge_failure_to_candidate,
+)
 from escm_bench.arena.scenarios import ARENA_SCENARIOS, get_scenarios
 from escm_bench.contracts import Scorecard
 
@@ -75,6 +81,30 @@ def _run_one_h2h_battle(
     fog_of_war: bool = True,
     max_turns: int = 120,
 ) -> H2HBattleResult:
+    progress = {"candidate_saw_state": False}
+    try:
+        return _run_one_h2h_battle_inner(
+            runner, candidate_bot, baseline_bot, scenario, seed,
+            candidate_side=candidate_side, fog_of_war=fog_of_war, max_turns=max_turns, progress=progress,
+        )
+    except Exception as exc:
+        if progress["candidate_saw_state"]:
+            raise charge_failure_to_candidate(exc) from exc
+        raise
+
+
+def _run_one_h2h_battle_inner(
+    runner: ShowdownArenaRunner,
+    candidate_bot: TrainerBot,
+    baseline_bot: TrainerBot,
+    scenario: dict[str, Any],
+    seed: list[int],
+    *,
+    candidate_side: str,
+    fog_of_war: bool,
+    max_turns: int,
+    progress: dict[str, bool],
+) -> H2HBattleResult:
     bots = {
         "p1": candidate_bot if candidate_side == "p1" else baseline_bot,
         "p2": baseline_bot if candidate_side == "p1" else candidate_bot,
@@ -106,6 +136,7 @@ def _run_one_h2h_battle(
             legal = resp["legal_actions"][side_tag]
             state = resp["states"][side_tag]
             if side_tag == candidate_side:
+                progress["candidate_saw_state"] = True
                 try:
                     dec = candidate_bot.choose_action(state, legal)
                 except Exception as exc:  # noqa: BLE001 - attribute any candidate crash to the candidate
@@ -116,7 +147,9 @@ def _run_one_h2h_battle(
             else:
                 dec = bots[side_tag].choose_action(state, legal)
                 if dec.fatal:
-                    raise RuntimeError(f"baseline bot failed: {dec.reason}")  # excluded like a referee error
+                    if dec.reason.startswith("bot spawn error"):
+                        raise BaselineUnavailableError(f"baseline bot failed: {dec.reason}")  # operator error: excluded
+                    raise RuntimeError(f"baseline bot failed: {dec.reason}")  # died mid-game: see charge_failure_to_candidate
             if side_tag == candidate_side:
                 cand_decisions += 1
                 if dec.valid:
@@ -217,9 +250,11 @@ def run_head_to_head(
     `TrainerBot.reseed(base_seed)` (an external `SubprocessBot` baseline receives it as the
     `ESCM_BENCH_SEED` environment variable).
 
-    A battle whose referee, transport or baseline raises is recorded with `error_source="referee"`,
+    A battle that fails before the candidate is shown any state (referee start-up or init), or whose baseline can't
+    be started, is recorded with `error_source="referee"`,
     excluded from the aggregates, and the run continues on a fresh referee. A battle where the
-    candidate bot itself raises is recorded with `error_source="candidate"` and scored as a baseline win.
+    candidate bot itself raises, or where the referee/baseline fails after the candidate has seen a state (the
+    candidate could have killed it), is recorded with `error_source="candidate"` and scored as a baseline win.
     """
     seed_is_secret = base_seed is None
     run_seed = new_secret_base_seed() if base_seed is None else int(base_seed)

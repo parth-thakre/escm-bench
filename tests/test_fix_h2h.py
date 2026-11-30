@@ -48,6 +48,8 @@ for line in sys.stdin:
         else:
             print(json.dumps({"ok": True, "done": False, "legal_actions": legal, "state": {}}), flush=True)
     else:
+        if "diemid" in sid:
+            sys.exit(9)  # dies after the bots were shown a state (e.g. killed by a losing candidate)
         if mode == "h2h":
             acts = req["actions"]
             winner = "p1" if acts["p1"] >= acts["p2"] else "p2"
@@ -416,3 +418,18 @@ def test_full_build_suite_key_hashes_baseline_bot_command(tmp_path: Path, monkey
         for cmd in ("python3 bot_a.py", "python3 bot_b.py")
     ]
     assert keys[0] != keys[1]
+
+
+def test_referee_death_after_candidate_saw_state_counts_as_candidate_loss(tmp_path: Path, fake_referee: str) -> None:
+    """Council round 1 (Fable): the candidate runs under the grader's uid and can kill the referee when losing;
+    excluding those battles erased its losses. Now they count as baseline wins."""
+    scen = _scen_file(tmp_path, ["ok1", "diemid"])
+    card = run_head_to_head(FirstLegalBot(), FirstLegalBot(), scenarios_file=scen, referee_cmd=fake_referee, seeds_per_scenario=1, base_seed=1)
+    s = card.summary
+    assert s["errored_battles"] == 0 and s["candidate_fault_battles"] == 2 and s["battles"] == 4, s
+    died = [b for b in card.details["battles"] if b["scenario_id"] == "diemid"]
+    assert all(b["winner"] == "baseline" and "after the candidate saw a state" in b["error"] for b in died)
+
+    arena = run_arena_suite(FirstLegalBot(), scenarios_file=scen, referee_cmd=fake_referee, seeds_per_scenario=1)
+    assert arena.summary["errored_battles"] == 0 and arena.summary["candidate_fault_battles"] == 1
+    assert arena.summary["battles"] == 2 and arena.summary["snowball_reward_mean"] == 1.5

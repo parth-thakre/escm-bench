@@ -29,6 +29,25 @@ class CandidateBotError(RuntimeError):
     """The candidate bot itself raised while choosing an action (the candidate's fault, not the referee's)."""
 
 
+class BaselineUnavailableError(RuntimeError):
+    """The baseline bot could not be started (operator error): the battle is excluded, not scored."""
+
+
+def charge_failure_to_candidate(exc: BaseException) -> BaseException:
+    """Map a failure that happened after the candidate was shown a battle state to a candidate fault.
+
+    The candidate runs on the host under the grader's uid, so it could kill the referee (or the baseline process)
+    whenever it is losing. Excluding such battles would let it erase its losses, so any referee/transport/opponent
+    failure after the candidate has seen a state counts as a candidate loss. Only failures before that (referee
+    start-up, battle init) and a baseline that can't start at all are excluded from the aggregates.
+    """
+    if isinstance(exc, (CandidateBotError, BaselineUnavailableError)):
+        return exc
+    err = CandidateBotError(f"battle failed after the candidate saw a state (counted as a loss): {type(exc).__name__}: {exc}")
+    err.__cause__ = exc
+    return err
+
+
 def _percentile(values: list[float], pct: float) -> float:
     if not values:
         return 0.0
@@ -126,6 +145,24 @@ class ShowdownArenaRunner:
         fog_of_war: bool = True,
         max_turns: int = 120,
     ) -> ArenaBattleResult:
+        progress = {"candidate_saw_state": False}
+        try:
+            return self._run_battle(bot, scenario, seed, player_policy, fog_of_war, max_turns, progress)
+        except Exception as exc:
+            if progress["candidate_saw_state"]:
+                raise charge_failure_to_candidate(exc) from exc
+            raise
+
+    def _run_battle(
+        self,
+        bot: TrainerBot,
+        scenario: dict[str, Any],
+        seed: list[int],
+        player_policy: str,
+        fog_of_war: bool,
+        max_turns: int,
+        progress: dict[str, bool],
+    ) -> ArenaBattleResult:
         resp = self._rpc(
             {
                 "cmd": "init",
@@ -153,6 +190,7 @@ class ShowdownArenaRunner:
         while not resp["done"] and resp.get("legal_actions") and guard < 600:
             guard += 1
             legal = resp["legal_actions"]
+            progress["candidate_saw_state"] = True
             try:
                 dec = bot.choose_action(resp["state"], legal)
             except Exception as exc:  # noqa: BLE001 - attribute any bot crash to the candidate
