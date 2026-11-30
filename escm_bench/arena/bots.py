@@ -56,6 +56,13 @@ class TrainerBot(abc.ABC):
     def close(self) -> None:
         pass
 
+    def reseed(self, seed: int) -> None:
+        """Seed any internal randomness from a per-run seed (no-op for deterministic bots).
+
+        The H2H runner calls this on the baseline bot once per run with the secret run seed so
+        baseline play differs across runs and cannot be memorized.
+        """
+
 
 class FirstLegalBot(TrainerBot):
     name = "baseline:first-legal"
@@ -70,6 +77,9 @@ class RandomBot(TrainerBot):
 
     def __init__(self, seed: int = 0) -> None:
         self.name = f"baseline:random-{seed}"
+        self._rng = random.Random(seed)
+
+    def reseed(self, seed: int) -> None:
         self._rng = random.Random(seed)
 
     def choose_action(self, state: dict[str, Any], legal_actions: list[dict[str, Any]]) -> BotDecision:
@@ -115,6 +125,17 @@ class HeuristicSnowballBot(TrainerBot):
 
     name = "baseline:heuristic-snowball"
     mode = "baseline"
+
+    # Relative score jitter applied once seeded (keeps the policy's character, varies close calls).
+    SEEDED_JITTER = 0.15
+
+    def __init__(self, seed: int | None = None) -> None:
+        self._rng: random.Random | None = None
+        if seed is not None:
+            self.reseed(seed)
+
+    def reseed(self, seed: int) -> None:
+        self._rng = random.Random(seed)
 
     def choose_action(self, state: dict[str, Any], legal_actions: list[dict[str, Any]]) -> BotDecision:
         t0 = time.perf_counter()
@@ -164,6 +185,9 @@ class HeuristicSnowballBot(TrainerBot):
                         score *= 1.35
                     if kind in ("mega", "ultra"):
                         score += 25.0
+            if self._rng is not None:
+                # Seeded: jitter scores and break exact ties randomly. Unseeded: fully deterministic.
+                score = score * (1.0 + self._rng.uniform(-self.SEEDED_JITTER, self.SEEDED_JITTER)) + self._rng.uniform(0.0, 1e-6)
             if score > best_score:
                 best_score = score
                 best = act
@@ -378,6 +402,9 @@ def timed_write_line(proc: subprocess.Popen[str], line: str, timeout_sec: float)
     return True
 
 
+SEED_ENV_VAR = "ESCM_BENCH_SEED"
+
+
 def _sanitized_bot_env() -> dict[str, str]:
     """Minimal allowlisted environment for candidate bot subprocesses (strips host secrets/API keys)."""
     return {
@@ -408,7 +435,10 @@ class SubprocessBot(TrainerBot):
         *,
         cwd: str | os.PathLike[str] | None = None,
         inherit_env: bool = False,
+        extra_env: dict[str, str] | None = None,
     ) -> None:
+        self.command = command
+        self.extra_env: dict[str, str] = dict(extra_env or {})
         self.argv = shlex.split(command)
         self.name = name or (f"cmd:{self.argv[0]}" if self.argv else "cmd:empty")
         self.timeout_sec = timeout_sec
@@ -432,7 +462,7 @@ class SubprocessBot(TrainerBot):
             self._proc = subprocess.Popen(
                 self.argv,
                 cwd=self.cwd,
-                env=None if self.inherit_env else _sanitized_bot_env(),
+                env=self._child_env(),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -470,6 +500,22 @@ class SubprocessBot(TrainerBot):
                     pass
 
         threading.Thread(target=_reader, daemon=True).start()
+
+    def _child_env(self) -> dict[str, str] | None:
+        if self.inherit_env:
+            return {**os.environ, **self.extra_env} if self.extra_env else None
+        return {**_sanitized_bot_env(), **self.extra_env}
+
+    def reseed(self, seed: int) -> None:
+        """Expose the per-run seed to the bot process as `ESCM_BENCH_SEED`.
+
+        A process already running without it is stopped; `choose_action` restarts it with the new env.
+        """
+        value = str(int(seed))
+        if self.extra_env.get(SEED_ENV_VAR) == value:
+            return
+        self.extra_env[SEED_ENV_VAR] = value
+        self._kill_proc()
 
     def _kill_proc(self) -> None:
         pgid = self._pgid

@@ -25,6 +25,10 @@ REPO_ROOT = PKG_ROOT.parent
 REFEREE_SCRIPT = PKG_ROOT / "assets" / "referee" / "showdown_arena.cjs"
 
 
+class CandidateBotError(RuntimeError):
+    """The candidate bot itself raised while choosing an action (the candidate's fault, not the referee's)."""
+
+
 def _percentile(values: list[float], pct: float) -> float:
     if not values:
         return 0.0
@@ -149,7 +153,10 @@ class ShowdownArenaRunner:
         while not resp["done"] and resp.get("legal_actions") and guard < 600:
             guard += 1
             legal = resp["legal_actions"]
-            dec = bot.choose_action(resp["state"], legal)
+            try:
+                dec = bot.choose_action(resp["state"], legal)
+            except Exception as exc:  # noqa: BLE001 - attribute any bot crash to the candidate
+                raise CandidateBotError(f"{type(exc).__name__}: {exc}") from exc
             decisions += 1
             if dec.valid:
                 valid_decisions += 1
@@ -235,9 +242,17 @@ def run_arena_suite(
     track: str = "track1_arena",
     run_id: str | None = None,
 ) -> Scorecard:
+    """Run `bot` against the referee's scripted player across scenarios x seeds.
+
+    Each battle is isolated: if the referee (or transport) fails, that battle is recorded under
+    `details.errored_battles` with `source="referee"`, excluded from every aggregate, and the suite
+    continues on a fresh referee process. If the candidate bot itself raises, the battle is recorded
+    with `source="candidate"` and scored as a lost battle (0 reward, 0 KOs, one invalid decision).
+    """
     scenarios = get_scenarios(scenario_names, scenarios_file=scenarios_file)
-    runner = ShowdownArenaRunner(referee_cmd=referee_cmd)
+    runner: ShowdownArenaRunner | None = None
     battles: list[ArenaBattleResult] = []
+    errors: list[dict[str, Any]] = []
     try:
         for s_idx, scen in enumerate(scenarios):
             for k in range(seeds_per_scenario):
@@ -247,17 +262,36 @@ def run_arena_suite(
                     (base_seed * 7 + s_idx * 53 + k * 41) % 65535 + 1,
                     (base_seed * 11 + s_idx * 71 + k * 59) % 65535 + 1,
                 ]
-                battles.append(
-                    runner.run_battle(
-                        bot=bot,
-                        scenario=scen,
-                        seed=seed,
-                        player_policy=player_policy,
-                        fog_of_war=fog_of_war,
+                try:
+                    if runner is None:
+                        runner = ShowdownArenaRunner(referee_cmd=referee_cmd)
+                    battles.append(
+                        runner.run_battle(
+                            bot=bot,
+                            scenario=scen,
+                            seed=seed,
+                            player_policy=player_policy,
+                            fog_of_war=fog_of_war,
+                        )
                     )
-                )
+                except Exception as exc:  # noqa: BLE001 - isolate any per-battle failure
+                    source = "candidate" if isinstance(exc, CandidateBotError) else "referee"
+                    errors.append(
+                        {
+                            "scenario_id": str(scen.get("id")),
+                            "seed": seed,
+                            "source": source,
+                            "error": f"{type(exc).__name__}: {exc}"[:500],
+                        }
+                    )
+                    if source == "candidate":
+                        battles.append(_candidate_fault_battle(scen, seed, player_policy))
+                    if runner is not None:
+                        runner.close()
+                    runner = None
     finally:
-        runner.close()
+        if runner is not None:
+            runner.close()
         bot.close()
 
     n = max(1, len(battles))
@@ -277,8 +311,11 @@ def run_arena_suite(
         "scenarios": [s["id"] for s in scenarios],
         "player_policy": player_policy,
         "fog_of_war": fog_of_war,
-        "snowball_reward_mean": round(statistics.mean(b.snowball_reward for b in battles), 3),
-        "kos_per_fight": round(statistics.mean(b.player_kos for b in battles), 3),
+        "battles_attempted": len(battles) + sum(1 for e in errors if e["source"] == "referee"),
+        "errored_battles": sum(1 for e in errors if e["source"] == "referee"),
+        "candidate_fault_battles": sum(1 for e in errors if e["source"] == "candidate"),
+        "snowball_reward_mean": round(statistics.mean(b.snowball_reward for b in battles), 3) if battles else 0.0,
+        "kos_per_fight": round(statistics.mean(b.player_kos for b in battles), 3) if battles else 0.0,
         "blood_drawn_pct": round(100.0 * sum(1 for b in battles if b.blood_drawn) / n, 1),
         "multi_ko_pct": round(100.0 * sum(1 for b in battles if b.multi_ko) / n, 1),
         "wipe_pct": round(100.0 * sum(1 for b in battles if b.wiped) / n, 1),
@@ -305,5 +342,29 @@ def run_arena_suite(
         model=bot.name,
         mode=bot.mode,
         summary=summary,
-        details={"battles": [b.to_dict() for b in battles]},
+        details={"battles": [b.to_dict() for b in battles], "errored_battles": errors},
+    )
+
+
+def _candidate_fault_battle(scenario: dict[str, Any], seed: list[int], player_policy: str) -> ArenaBattleResult:
+    return ArenaBattleResult(
+        scenario_id=str(scenario.get("id")),
+        seed=seed,
+        player_policy=player_policy,
+        turns=0,
+        decisions=1,
+        winner=None,
+        ai_won=False,
+        player_kos=0,
+        player_team_size=len(scenario.get("p2") or []),  # referee: p1 = AI (candidate), p2 = scripted player
+        ai_kos=0,
+        ai_team_size=len(scenario.get("p1") or []),
+        blood_drawn=False,
+        multi_ko=False,
+        wiped=False,
+        snowball_reward=0.0,
+        valid_decisions=0,
+        parse_errors=0,
+        illegal_actions=0,
+        timeouts=0,
     )

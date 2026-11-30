@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import secrets
+import shlex
 import statistics
 import time
 from dataclasses import asdict, dataclass, field
@@ -11,8 +13,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from escm_bench.arena.bots import TrainerBot
-from escm_bench.arena.runner import ShowdownArenaRunner, _percentile
+from escm_bench.arena.bots import SubprocessBot, TrainerBot
+from escm_bench.arena.runner import CandidateBotError, ShowdownArenaRunner, _percentile
 from escm_bench.arena.scenarios import ARENA_SCENARIOS, get_scenarios
 from escm_bench.contracts import Scorecard
 
@@ -31,9 +33,35 @@ class H2HBattleResult:
     candidate_decisions: int
     candidate_valid_decisions: int
     candidate_latencies_ms: list[float] = field(default_factory=list)
+    # Set when the battle could not finish: "referee" (referee/transport/baseline failure, excluded from
+    # the aggregates) or "candidate" (the candidate bot raised; scored as a baseline win).
+    error: str | None = None
+    error_source: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def new_secret_base_seed() -> int:
+    """Fresh unpredictable per-run H2H base seed (32 bits, from `secrets`)."""
+    return secrets.randbits(32)
+
+
+def derive_battle_seed(base_seed: int, scenario_index: int, seed_index: int) -> list[int]:
+    """Showdown PRNG seed (4 x 16-bit words) for one scenario/seed slot, derived by hashing.
+
+    Hashing (rather than a linear formula) means nothing about one run's battles predicts another's.
+    """
+    digest = hashlib.sha256(f"escm-h2h|{int(base_seed)}|{scenario_index}|{seed_index}".encode("utf-8")).digest()
+    return [int.from_bytes(digest[i : i + 2], "big") % 65535 + 1 for i in range(0, 8, 2)]
+
+
+def _baseline_cmd_of(baseline_bot: TrainerBot, baseline_cmd: str | None) -> str | None:
+    if baseline_cmd:
+        return baseline_cmd
+    if isinstance(baseline_bot, SubprocessBot):
+        return shlex.join(baseline_bot.argv)
+    return None
 
 
 def _run_one_h2h_battle(
@@ -77,7 +105,13 @@ def _run_one_h2h_battle(
         for side_tag in resp["pending_sides"]:
             legal = resp["legal_actions"][side_tag]
             state = resp["states"][side_tag]
-            dec = bots[side_tag].choose_action(state, legal)
+            if side_tag == candidate_side:
+                try:
+                    dec = candidate_bot.choose_action(state, legal)
+                except Exception as exc:  # noqa: BLE001 - attribute any candidate crash to the candidate
+                    raise CandidateBotError(f"{type(exc).__name__}: {exc}") from exc
+            else:
+                dec = bots[side_tag].choose_action(state, legal)
             if side_tag == candidate_side:
                 cand_decisions += 1
                 if dec.valid:
@@ -131,6 +165,10 @@ def _h2h_suite_key(
     fog_of_war: bool,
     seeds_per_scenario: int,
     mirror_sides: bool,
+    *,
+    baseline_cmd: str | None = None,
+    base_seed: int | None = None,
+    seed_is_secret: bool = False,
 ) -> str:
     ids = [s["id"] for s in scenarios]
     content_hash = hashlib.sha256(
@@ -144,7 +182,11 @@ def _h2h_suite_key(
         base = f"gen7-h2h-subset({','.join(sorted(ids))})"
     fog_tag = "fog" if fog_of_war else "nofog"
     mir_tag = "mirrored" if mirror_sides else "p1only"
-    return f"{base} | vs:{baseline_name} | {fog_tag} | {mir_tag} | s{seeds_per_scenario}"
+    base_hash = hashlib.sha256(f"{baseline_name}|{baseline_cmd or 'builtin'}".encode("utf-8")).hexdigest()[:6]
+    # Secret-seed runs are independent samples of the same distribution, so they share one suite.
+    # A fixed (overridden) seed replays one specific set of games, so each fixed seed is its own suite.
+    seed_tag = "seed:secret" if seed_is_secret else f"seed:{base_seed}"
+    return f"{base} | vs:{baseline_name}({base_hash}) | {fog_tag} | {mir_tag} | s{seeds_per_scenario} | {seed_tag}"
 
 
 def run_head_to_head(
@@ -155,42 +197,69 @@ def run_head_to_head(
     scenarios_file: Path | None = None,
     referee_cmd: str | None = None,
     seeds_per_scenario: int = 2,
-    base_seed: int = 2001,
+    base_seed: int | None = None,
+    baseline_cmd: str | None = None,
     fog_of_war: bool = True,
     mirror_sides: bool = True,
     track: str = "h2h",
     run_id: str | None = None,
 ) -> Scorecard:
-    """Pit candidate's trained NN bot directly against our reference `escm` model on untouched Showdown."""
+    """Pit candidate's trained NN bot directly against our reference `escm` model on untouched Showdown.
+
+    `base_seed=None` (the default) draws a secret per-run seed with `secrets`, so the battle PRNG seeds
+    and the baseline's seeded choices change every run; pass an int to replay a run exactly. The seed
+    is recorded in the scorecard summary as `base_seed`. The baseline bot is reseeded via
+    `TrainerBot.reseed(base_seed)` (an external `SubprocessBot` baseline receives it as the
+    `ESCM_BENCH_SEED` environment variable).
+
+    A battle whose referee, transport or baseline raises is recorded with `error_source="referee"`,
+    excluded from the aggregates, and the run continues on a fresh referee. A battle where the
+    candidate bot itself raises is recorded with `error_source="candidate"` and scored as a baseline win.
+    """
+    seed_is_secret = base_seed is None
+    run_seed = new_secret_base_seed() if base_seed is None else int(base_seed)
+    resolved_baseline_cmd = _baseline_cmd_of(baseline_bot, baseline_cmd)
     scenarios = get_scenarios(scenario_names, scenarios_file=scenarios_file)
-    runner = ShowdownArenaRunner(referee_cmd=referee_cmd)
     battles: list[H2HBattleResult] = []
     sides = ("p1", "p2") if mirror_sides else ("p1",)
+    baseline_bot.reseed(run_seed)
+    runner: ShowdownArenaRunner | None = None
     try:
         for s_idx, scen in enumerate(scenarios):
             for k in range(seeds_per_scenario):
-                seed = [
-                    (base_seed + s_idx * 97 + k * 13) % 65535 + 1,
-                    (base_seed * 3 + s_idx * 31 + k * 29) % 65535 + 1,
-                    (base_seed * 7 + s_idx * 53 + k * 41) % 65535 + 1,
-                    (base_seed * 11 + s_idx * 71 + k * 59) % 65535 + 1,
-                ]
+                seed = derive_battle_seed(run_seed, s_idx, k)
                 for cand_side in sides:
-                    battles.append(
-                        _run_one_h2h_battle(
-                            runner,
-                            candidate_bot,
-                            baseline_bot,
-                            scen,
-                            seed,
-                            candidate_side=cand_side,
-                            fog_of_war=fog_of_war,
+                    try:
+                        if runner is None:
+                            runner = ShowdownArenaRunner(referee_cmd=referee_cmd)
+                        battles.append(
+                            _run_one_h2h_battle(
+                                runner,
+                                candidate_bot,
+                                baseline_bot,
+                                scen,
+                                seed,
+                                candidate_side=cand_side,
+                                fog_of_war=fog_of_war,
+                            )
                         )
-                    )
+                    except Exception as exc:  # noqa: BLE001 - isolate any per-battle failure
+                        source = "candidate" if isinstance(exc, CandidateBotError) else "referee"
+                        battles.append(_errored_battle(scen, seed, cand_side, source, exc))
+                        # The referee may be dead or mid-battle: start a fresh one for the next battle.
+                        if runner is not None:
+                            runner.close()
+                        runner = None
     finally:
-        runner.close()
+        if runner is not None:
+            runner.close()
         candidate_bot.close()
         baseline_bot.close()
+
+    errored = [b for b in battles if b.error_source == "referee"]
+    candidate_faults = [b for b in battles if b.error_source == "candidate"]
+    battles_all = battles
+    battles = [b for b in battles_all if b.error_source != "referee"]
 
     n = max(1, len(battles))
     cand_wins = sum(1 for b in battles if b.winner == "candidate")
@@ -220,11 +289,20 @@ def run_head_to_head(
         fog_of_war,
         seeds_per_scenario,
         mirror_sides,
+        baseline_cmd=resolved_baseline_cmd,
+        base_seed=run_seed,
+        seed_is_secret=seed_is_secret,
     )
     summary = {
         "suite_key": suite_key,
         "baseline_model": baseline_bot.name,
+        "baseline_cmd": resolved_baseline_cmd,
+        "base_seed": run_seed,
+        "seed_source": "secret" if seed_is_secret else "override",
         "battles": len(battles),
+        "battles_attempted": len(battles_all),
+        "errored_battles": len(errored),
+        "candidate_fault_battles": len(candidate_faults),
         "mirror_sides": mirror_sides,
         "fog_of_war": fog_of_war,
         "candidate_wins": cand_wins,
@@ -258,5 +336,26 @@ def run_head_to_head(
         model=candidate_bot.name,
         mode=f"h2h-vs-{baseline_bot.name}",
         summary=summary,
-        details={"battles": [b.to_dict() for b in battles]},
+        details={"battles": [b.to_dict() for b in battles_all]},
+    )
+
+
+def _errored_battle(
+    scenario: dict[str, Any], seed: list[int], candidate_side: str, source: str, exc: BaseException
+) -> H2HBattleResult:
+    return H2HBattleResult(
+        scenario_id=str(scenario.get("id")),
+        seed=seed,
+        candidate_side=candidate_side,
+        turns=0,
+        winner="baseline" if source == "candidate" else None,
+        candidate_snowball=0.0,
+        baseline_snowball=0.0,
+        candidate_kos_inflicted=0,
+        baseline_kos_inflicted=0,
+        # A candidate crash counts as one invalid decision; referee failures don't touch legality.
+        candidate_decisions=1 if source == "candidate" else 0,
+        candidate_valid_decisions=0,
+        error=f"{type(exc).__name__}: {exc}"[:500],
+        error_source=source,
     )

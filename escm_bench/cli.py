@@ -66,6 +66,7 @@ def _cmd_grade_submission(args: argparse.Namespace) -> int:
         perf_repeats=args.perf_repeats,
         arena_seeds=args.arena_seeds,
         h2h_seeds=args.h2h_seeds,
+        h2h_base_seed=args.h2h_base_seed,
         bridge_seed=args.bridge_seed,
         scenario_names=scenarios,
         scenarios_file=Path(args.scenarios_file) if args.scenarios_file else None,
@@ -88,7 +89,7 @@ def _cmd_h2h(args: argparse.Namespace) -> int:
     elif args.candidate_bot == "heuristic":
         cand = HeuristicSnowballBot()
     elif args.candidate_bot == "random":
-        cand = RandomBot(seed=args.seed)
+        cand = RandomBot(seed=args.seed if args.seed is not None else 0)
     else:
         cand = FirstLegalBot()
 
@@ -98,7 +99,8 @@ def _cmd_h2h(args: argparse.Namespace) -> int:
     elif args.baseline_bot == "heuristic":
         base = HeuristicSnowballBot()
     elif args.baseline_bot == "random":
-        base = RandomBot(seed=args.seed + 17)
+        base = RandomBot()  # reseeded from the per-run H2H base seed by run_head_to_head
+        base.name = "baseline:random"
     else:
         base = FirstLegalBot()
 
@@ -111,6 +113,7 @@ def _cmd_h2h(args: argparse.Namespace) -> int:
         referee_cmd=args.referee_cmd or None,
         seeds_per_scenario=args.seeds,
         base_seed=args.seed,
+        baseline_cmd=args.baseline_cmd or None,
         fog_of_war=not args.no_fog,
         mirror_sides=not args.no_mirror,
         run_id=args.run_id,
@@ -279,6 +282,12 @@ def build_parser() -> argparse.ArgumentParser:
     pg.add_argument("--fuzz-seed", type=int, default=None)
     pg.add_argument("--perf-repeats", type=int, default=2, help="Host-timed oracle replay passes")
     pg.add_argument("--h2h-seeds", type=int, default=2, help="Mirrored H2H seeds per scenario vs baseline model")
+    pg.add_argument(
+        "--h2h-base-seed",
+        type=int,
+        default=None,
+        help="Replay a specific H2H run. Default: a fresh secret seed per run (recorded in the scorecard)",
+    )
     pg.add_argument("--arena-seeds", type=int, default=2, help="Snowball gauntlet seeds per scenario")
     pg.add_argument("--bridge-seed", type=int, default=None, help="Optional explicit bridge turn/EC randomization seed")
     pg.add_argument("--scenarios", default="", help="Optional comma-separated scenario IDs")
@@ -303,7 +312,14 @@ def build_parser() -> argparse.ArgumentParser:
     ph.add_argument("--scenarios-file", default="")
     ph.add_argument("--referee-cmd", default="")
     ph.add_argument("--seeds", type=int, default=2)
-    ph.add_argument("--seed", type=int, default=2001)
+    ph.add_argument(
+        "--seed",
+        "--base-seed",
+        dest="seed",
+        type=int,
+        default=None,
+        help="H2H base seed for reproducing a run. Default: a fresh secret seed per run (recorded in the scorecard)",
+    )
     ph.add_argument("--no-fog", action="store_true")
     ph.add_argument("--no-mirror", action="store_true")
     ph.add_argument("--timeout", type=float, default=30.0)

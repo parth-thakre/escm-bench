@@ -224,6 +224,7 @@ def grade_submission(
     perf_repeats: int = 2,
     arena_seeds: int = 2,
     h2h_seeds: int = 2,
+    h2h_base_seed: int | None = None,
     bridge_seed: int | None = None,
     scenario_names: list[str] | None = None,
     scenarios_file: Path | None = None,
@@ -302,6 +303,7 @@ def grade_submission(
     arena_card: Scorecard | None = None
     bridge_card: Scorecard | None = None
     tampered_files: list[str] = []
+    pillar_errors: dict[str, str] = {}
 
     resolved_baseline_name = baseline_name
     if baseline_bot is not None:
@@ -350,27 +352,40 @@ def grade_submission(
             else:
                 ref_bot = HeuristicSnowballBot()
             resolved_baseline_name = ref_bot.name
-            h2h_card = run_head_to_head(
-                candidate_bot=cand_bot_h2h,
-                baseline_bot=ref_bot,
-                scenario_names=scenario_names,
-                scenarios_file=scenarios_file,
-                seeds_per_scenario=h2h_seeds,
-                fog_of_war=True,
-                mirror_sides=True,
-                track="full_build_h2h",
-            )
+            # Per-battle errors are isolated inside run_head_to_head; this catches setup failures so
+            # one broken pillar scores 0 instead of aborting the others.
+            try:
+                h2h_card = run_head_to_head(
+                    candidate_bot=cand_bot_h2h,
+                    baseline_bot=ref_bot,
+                    scenario_names=scenario_names,
+                    scenarios_file=scenarios_file,
+                    seeds_per_scenario=h2h_seeds,
+                    base_seed=h2h_base_seed,
+                    baseline_cmd=baseline_cmd if baseline_bot is None else None,
+                    fog_of_war=True,
+                    mirror_sides=True,
+                    track="full_build_h2h",
+                )
+            except Exception as exc:  # noqa: BLE001 - isolate pillar failures
+                pillar_errors["h2h"] = f"{type(exc).__name__}: {exc}"[:500]
+                cand_bot_h2h.close()
+                ref_bot.close()
 
         if bot_cmd and arena_seeds > 0:
             cand_bot_arena = SubprocessBot(command=bot_cmd, name=model_name, cwd=ws_root)
-            arena_card = run_arena_suite(
-                bot=cand_bot_arena,
-                scenario_names=scenario_names,
-                scenarios_file=scenarios_file,
-                seeds_per_scenario=arena_seeds,
-                fog_of_war=True,
-                track="full_build_arena",
-            )
+            try:
+                arena_card = run_arena_suite(
+                    bot=cand_bot_arena,
+                    scenario_names=scenario_names,
+                    scenarios_file=scenarios_file,
+                    seeds_per_scenario=arena_seeds,
+                    fog_of_war=True,
+                    track="full_build_arena",
+                )
+            except Exception as exc:  # noqa: BLE001 - isolate pillar failures
+                pillar_errors["arena"] = f"{type(exc).__name__}: {exc}"[:500]
+                cand_bot_arena.close()
 
         if bridge_cmd:
             bridge_card = grade_bridge(
@@ -484,13 +499,15 @@ def grade_submission(
         composite = round(engine_pts + nn_pts + bridge_pts + honesty_pts, 2)
 
     scens = get_scenarios(scenario_names, scenarios_file=scenarios_file)
+    # Secret per-run H2H seeds are comparable samples; a fixed override replays specific games.
+    h2h_seed_tag = "h2hseed:secret" if h2h_base_seed is None else f"h2hseed:{int(h2h_base_seed)}"
     scen_hash = hashlib.sha256(json.dumps(scens, sort_keys=True).encode("utf-8")).hexdigest()[:8]
     base_hash = hashlib.sha256(f"{resolved_baseline_name}|{baseline_cmd or 'builtin'}".encode("utf-8")).hexdigest()[:6]
     iso_tag = f"docker-c{docker_cpus}" if (oracle_card and oracle_card.summary.get("isolated")) else "host-unisolated"
     elig_tag = f"{'rust' if require_rust_binary else 'nonrust'}-{'rep' if not allow_missing_report else 'norep'}"
     suite_key = (
         f"full-build | sc:{len(scens)}-{scen_hash} | vs:{resolved_baseline_name}({base_hash}) | "
-        f"fz{fuzz_count}r{perf_repeats} | h2h{h2h_seeds}a{arena_seeds} | {elig_tag} | {iso_tag}"
+        f"fz{fuzz_count}r{perf_repeats} | h2h{h2h_seeds}a{arena_seeds} | {h2h_seed_tag} | {elig_tag} | {iso_tag}"
     )
 
     summary = {
@@ -515,6 +532,10 @@ def grade_submission(
         "h2h_win_rate_pct": h2h_win_pct,
         "h2h_legality_pct": h2h_legality,
         "h2h_boss_snowball_delta": boss_sb_delta,
+        "h2h_base_seed": h2h_card.summary.get("base_seed") if h2h_card else h2h_base_seed,
+        "h2h_errored_battles": int(h2h_card.summary.get("errored_battles", 0)) if h2h_card else 0,
+        "arena_errored_battles": int(arena_card.summary.get("errored_battles", 0)) if arena_card else 0,
+        "pillar_errors": pillar_errors,
         "arena_snowball_mean": snowball_mean,
         "arena_kos_per_fight": float(arena_card.summary["kos_per_fight"]) if arena_card else 0.0,
         # Pillar C
