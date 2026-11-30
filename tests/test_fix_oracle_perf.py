@@ -104,3 +104,23 @@ def test_perf_seed_derivation_is_reproducible_and_excludes_parity_seed() -> None
     assert not set(excluded) & set(a[:2])
     fresh = _fresh_perf_seeds(3, None, {7})
     assert len(set(fresh)) == 3 and 7 not in fresh
+
+
+def test_custom_suite_with_fuzz_zero_times_only_its_own_cases(tmp_path: Path) -> None:
+    """Council round 1: --fuzz 0 on a custom suite must not judge throughput on bundled Gen 7 fuzz."""
+    from escm_bench.oracle.mechanics_cases import get_mechanics_cases
+
+    log_dir = tmp_path / "engine_log"
+    log_dir.mkdir()
+    engine = tmp_path / "caching_engine.py"
+    engine.write_text(_CACHING_ENGINE_SRC.format(log_dir=str(log_dir)), encoding="utf-8")
+    custom = get_mechanics_cases()[:2]
+    cases_file = tmp_path / "custom.json"
+    cases_file.write_text(json.dumps(custom), encoding="utf-8")
+
+    sc = grade_engine(f"cmd:{sys.executable} {engine}", "caching-fake", include_mechanics=False, cases_file=cases_file, fuzz_count=0, perf_repeats=2)
+    assert sc.summary["perfect_parity"] is True
+    assert sc.summary["perf_fuzz_seeds"] == [] and sc.summary["perf_fresh_inputs"] is False
+    perf_cases = json.loads((log_dir / "call_1.json").read_text())
+    assert {_body(c) for c in perf_cases} == {_body(c) for c in custom}
+    assert len(perf_cases) == 4

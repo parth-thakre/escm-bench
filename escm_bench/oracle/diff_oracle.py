@@ -637,15 +637,27 @@ def grade_engine(
         docker_floor = _measure_docker_noop_floor(docker_image, docker_cpus)
 
     if perfect_parity and repeats > 1:
-        # Size each fresh corpus like the hidden fuzz pass; suites without fuzz use one fuzz case per suite case.
-        perf_fuzz_count = effective_fuzz if effective_fuzz > 0 else len(cases)
-        multi_cases, multi_golden, perf_fuzz_seeds = build_fresh_perf_batch(
-            repeats,
-            perf_fuzz_count,
-            base_seed=fuzz_seed,
-            exclude_seeds={actual_fuzz_seed} if actual_fuzz_seed is not None else set(),
-            referee_cmd=referee_cmd,
-        )
+        multi_cases: list[dict[str, Any]] = []
+        multi_golden: list[dict[str, Any]] = []
+        if effective_fuzz > 0:
+            # Size each fresh corpus like the hidden fuzz pass.
+            perf_fuzz_count = effective_fuzz
+            multi_cases, multi_golden, perf_fuzz_seeds = build_fresh_perf_batch(
+                repeats,
+                perf_fuzz_count,
+                base_seed=fuzz_seed,
+                exclude_seeds={actual_fuzz_seed} if actual_fuzz_seed is not None else set(),
+                referee_cmd=referee_cmd,
+            )
+        else:
+            # Custom / external-golden suites run with --fuzz 0 time only the suite's own cases (repeated), so
+            # throughput is never judged on bundled Gen 7 fuzz outside the chosen suite. Reported as
+            # perf_fresh_inputs=False: a caching engine can inflate these repeats.
+            for rep in range(repeats):
+                for c in cases:
+                    rep_id = f"{c['id']}__rep{rep}"
+                    multi_cases.append({**c, "id": rep_id})
+                    multi_golden.append({**golden_by_id[c["id"]], "id": rep_id})
         perf_verified_steps = sum(len(g.get("steps") or []) for g in multi_golden)
         m_resp, m_err, m_elapsed = run_candidate_engine(
             engine_spec, multi_cases, timeout_sec=timeout_sec * repeats, docker_cpus=docker_cpus, referee_cmd=referee_cmd, cwd=cwd
@@ -712,6 +724,7 @@ def grade_engine(
         "perf_error": perf_error,
         "perf_repeats": repeats,
         "perf_fuzz_seeds": perf_fuzz_seeds,
+        "perf_fresh_inputs": bool(perf_fuzz_seeds),
         "perf_fuzz_count_per_repeat": perf_fuzz_count,
         "perf_verified_steps": perf_verified_steps,
         "verified_steps_per_pass": verified_steps_per_pass,
