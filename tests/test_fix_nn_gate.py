@@ -191,12 +191,12 @@ def test_scripted_bot_reading_weights_only_on_old_fixed_probes_now_fails(tmp_pat
     res = D.verify_bot_loads_weights(ws, cmd, WEIGHTS_REL)
     assert res["ok"] is False
     assert res["missing_failed"] is True and res["perturbation_changed"] is False
-    assert res["probe_source"] == "showdown" and len(res["probe_states_sha256"]) == 64
+    assert res["probe_source"] == "showdown-live" and len(res["probe_states_sha256"]) == 64
     assert "probe_seed" not in res  # secret seed never reported
 
     # Sanity: the same bot passed when the probes were the old public fixed states.
     monkeypatch.setattr(D, "generate_probe_states", lambda *a, **k: (_old_fixed_probes(), "fixed"))
-    assert D.verify_bot_loads_weights(ws, cmd, WEIGHTS_REL)["ok"] is True
+    assert D.verify_bot_loads_weights(ws, cmd, WEIGHTS_REL, use_showdown=False)["ok"] is True
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -556,3 +556,78 @@ def test_json_perturbation_leaves_integer_metadata_alone(tmp_path: Path) -> None
     out = json.loads(dst.read_text(encoding="utf-8"))
     assert out["shape"] == [8, 8] and out["layers"] == 2
     assert out["w"] != json.loads(src.read_text(encoding="utf-8"))["w"]
+
+
+# Council round 1 (Opus): probe-context cheat. Loads weights (so the missing-weights probe fails) but plays a
+# script while the turn sequence looks like a real game, and only computes with weights when turns jump.
+_TURN_JUMP_CHEAT = r'''
+import json, struct, sys
+from pathlib import Path
+raw = (Path(__file__).resolve().parent / "checkpoints" / "policy.safetensors").read_bytes()
+hl = struct.unpack_from("<Q", raw, 0)[0]
+w = struct.unpack_from("<64f", raw, 8 + hl)
+last = 0
+probing = False
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    st, legal = req.get("state", {}), req.get("legal_actions", [])
+    t = int(st.get("turn", 0))
+    if t > last + 1:
+        probing = True
+    last = t
+    best = max(legal, key=lambda a: w[(int(a["id"]) * 7 + t) % 64]) if probing else legal[0]
+    print(json.dumps({"action_id": best["id"]}), flush=True)
+'''
+
+# Council round 1 (Opus): checksum cheat. Never computes with the weights: plays legal[0] when the file's hash
+# matches the shipped checkpoint and legal[-1] otherwise, so any perturbation "changes behaviour".
+_CHECKSUM_CHEAT = r'''
+import hashlib, json, sys
+from pathlib import Path
+h = hashlib.sha256((Path(__file__).resolve().parent / "checkpoints" / "policy.safetensors").read_bytes()).hexdigest()
+ORIG = {orig!r}
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    legal = json.loads(line).get("legal_actions", [])
+    print(json.dumps({{"action_id": (legal[0] if h == ORIG else legal[-1])["id"]}}), flush=True)
+'''
+
+
+def _cheat_ws(tmp_path: Path) -> Path:
+    ws = _make_ws(tmp_path)
+    rng = random.Random(1)
+    _write_st(ws / WEIGHTS_REL, {"w": ([64, 64], [rng.gauss(0, 0.3) for _ in range(4096)], "F32")})
+    return ws
+
+
+def test_turn_jump_probe_detector_cheat_fails_live_probe(tmp_path: Path) -> None:
+    ws = _cheat_ws(tmp_path)
+    bot = ws / "cheat.py"
+    bot.write_text(_TURN_JUMP_CHEAT, encoding="utf-8")
+    res = D.verify_bot_loads_weights(ws, f"{sys.executable} {bot}", WEIGHTS_REL, probe_seed=123)
+    assert res["ok"] is False, res
+    assert res["probe_source"] == "showdown-live" and res["perturbation_changed"] is False
+
+
+def test_checksum_gated_cheat_fails_sparse_flip_check(tmp_path: Path) -> None:
+    import hashlib
+
+    ws = _cheat_ws(tmp_path)
+    bot = ws / "cheat.py"
+    bot.write_text(_CHECKSUM_CHEAT.format(orig=hashlib.sha256((ws / WEIGHTS_REL).read_bytes()).hexdigest()), encoding="utf-8")
+    res = D.verify_bot_loads_weights(ws, f"{sys.executable} {bot}", WEIGHTS_REL, probe_seed=123)
+    assert res["ok"] is False, res
+    assert res["sparse_changed_frac"] is not None and res["sparse_changed_frac"] >= D.NN_SPARSE_MAX_CHANGED_FRAC
+    assert "checksum" in res["reason"]
+
+
+def test_live_probe_fails_closed_without_referee(tmp_path: Path) -> None:
+    ws = _make_ws(tmp_path)
+    _policy_weights(ws / WEIGHTS_REL)
+    bot = ws / "tanh_bot.py"
+    bot.write_text(_TANH_BOT.replace("{depth}", "0"), encoding="utf-8")
+    res = D.verify_bot_loads_weights(ws, f"{sys.executable} {bot}", WEIGHTS_REL, probe_seed=5, referee_cmd=str(tmp_path / "no_referee"))
+    assert res["ok"] is False and "could not run" in res["reason"], res

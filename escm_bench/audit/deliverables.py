@@ -58,6 +58,14 @@ MAX_PT_PICKLE_BYTES = 8 * 1024 * 1024
 NN_PROBE_TIMEOUT_SEC = 15.0
 NN_PROBE_COUNT = 12
 NN_PERTURB_ATTEMPTS = 3
+# Live probe game: decisions with >= 2 legal actions the candidate makes in its own real Showdown game(s).
+NN_LIVE_MIN_DECISIONS = 8
+NN_LIVE_MAX_DECISIONS = 60
+NN_LIVE_MAX_GAMES = 3
+# Checksum-gating check: flip a sparse ~0.2% of weight signs. An honest net barely moves; a bot that switches policy
+# whenever the weights' hash changes flips (nearly) every decision.
+NN_SPARSE_FLIP_PROB = 0.002
+NN_SPARSE_MAX_CHANGED_FRAC = 0.9
 NN_PROBE_SEED_ENV = "ESCM_NN_PROBE_SEED"
 # Untrained-init detection only judges tensors with >= 4096 sampled weights: below that the statistical tests have
 # too little power (std tolerance would exceed 6%) and would flag honestly trained small nets.
@@ -1666,6 +1674,96 @@ def _resolve_probe_seed(probe_seed: int | None) -> tuple[int, bool]:
     return secrets.randbits(63), False
 
 
+class _SparseFlipRng:
+    """Stand-in for `random.Random` in `_write_perturbed_weights` that flips each weight sign with probability `p`."""
+
+    def __init__(self, seed: str, p: float) -> None:
+        self._r = random.Random(seed)
+        self._p = p
+
+    def randbytes(self, n: int) -> bytes:
+        return bytes(0x80 if self._r.random() < self._p else 0x00 for _ in range(n))
+
+    def random(self) -> float:
+        return 0.0 if self._r.random() < self._p else 0.99
+
+
+def _record_live_probe_game(
+    bot_cmd: str,
+    ws_root: Path,
+    seed: int,
+    *,
+    timeout_sec: float,
+    referee_cmd: str | None = None,
+) -> tuple[str, list[tuple[dict[str, Any], list[dict[str, Any]]]], list[int], str]:
+    """Let the candidate play its own real Showdown H2H game(s) from the real workspace and record what it saw.
+
+    Returns `(status, probes, actions, reason)` with status "ok", "bot" (the candidate failed) or "referee" (the
+    referee could not run). The opponent, scenario, battle seed and side all come from the secret `seed`. Because the
+    candidate drives its own side, the recorded states are exactly a real H2H trajectory: contiguous, one side, and
+    consistent with the candidate's own actions, so a bot cannot tell this run apart from H2H play. The shadow-copy
+    replays then feed back exactly these states in order.
+    """
+    from escm_bench.arena.bots import BotDecision, HeuristicSnowballBot, RandomBot, SubprocessBot, TrainerBot
+    from escm_bench.arena.h2h import _run_one_h2h_battle
+    from escm_bench.arena.runner import CandidateBotError, ShowdownArenaRunner
+    from escm_bench.arena.scenarios import get_scenarios
+
+    rng = random.Random(f"{seed}:live")
+    probes: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+    actions: list[int] = []
+    bad: list[str] = []
+    cand = SubprocessBot(bot_cmd, name="probe", timeout_sec=timeout_sec, cwd=ws_root)
+
+    class _Recorder(TrainerBot):
+        name = "nn-probe-candidate"
+
+        def choose_action(self, state: dict[str, Any], legal_actions: list[dict[str, Any]]) -> BotDecision:
+            if len(legal_actions) >= 2 and len(probes) < NN_LIVE_MAX_DECISIONS:
+                st, leg = copy.deepcopy(state), copy.deepcopy(legal_actions)
+                dec = cand.choose_action(state, legal_actions)
+                if not dec.valid:
+                    bad.append(dec.reason or "invalid decision")
+                    raise CandidateBotError(dec.reason or "invalid decision")
+                probes.append((st, leg))
+                actions.append(dec.action_id)
+                return dec
+            return cand.choose_action(state, legal_actions)
+
+    runner = None
+    try:
+        try:
+            runner = ShowdownArenaRunner(referee_cmd=referee_cmd, rpc_timeout_sec=30.0)
+        except Exception as exc:  # noqa: BLE001
+            return "referee", [], [], f"{type(exc).__name__}: {exc}"
+        scenarios = get_scenarios()
+        initial_pid = None
+        for _ in range(NN_LIVE_MAX_GAMES):
+            scen = rng.choice(scenarios)
+            bseed = [rng.randrange(1, 65536) for _ in range(4)]
+            opp: TrainerBot = HeuristicSnowballBot(seed=rng.randrange(2**31)) if rng.random() < 0.7 else RandomBot(seed=rng.randrange(2**31))
+            try:
+                _run_one_h2h_battle(runner, _Recorder(), opp, scen, bseed, candidate_side=rng.choice(("p1", "p2")), fog_of_war=True)
+            except CandidateBotError as exc:
+                return "bot", probes, actions, bad[0] if bad else str(exc)
+            except Exception as exc:  # noqa: BLE001
+                return "referee", probes, actions, f"{type(exc).__name__}: {exc}"
+            pid = cand._proc.pid if cand._proc is not None else None
+            if initial_pid is None:
+                initial_pid = pid
+            if pid is None or pid != initial_pid or cand._proc.poll() is not None:
+                return "bot", probes, actions, "bot exited or restarted mid-probe"
+            if len(probes) >= NN_LIVE_MIN_DECISIONS:
+                break
+    finally:
+        if runner is not None:
+            runner.close()
+        cand.close()
+    if len(probes) < NN_LIVE_MIN_DECISIONS:
+        return "referee", probes, actions, f"live probe games produced only {len(probes)} multi-choice decisions"
+    return "ok", probes, actions, "ok"
+
+
 def verify_bot_loads_weights(
     workspace: Path,
     bot_cmd: str,
@@ -1697,7 +1795,16 @@ def verify_bot_loads_weights(
         return {"ok": False, "reason": "weights file missing"}
 
     seed, seed_overridden = _resolve_probe_seed(probe_seed)
-    probes, probe_source = generate_probe_states(seed, probe_count, referee_cmd=referee_cmd, use_showdown=use_showdown)
+    live_status, live_reason = "skipped", ""
+    live_actions: list[int] = []
+    if use_showdown:
+        live_status, probes, live_actions, live_reason = _record_live_probe_game(
+            bot_cmd, ws_root, seed, timeout_sec=timeout_sec, referee_cmd=referee_cmd
+        )
+        probe_source = "showdown-live"
+    else:
+        # Test/offline path only: secret synthetic states, replayed statelessly. grade_submission never uses it.
+        probes, probe_source = generate_probe_states(seed, probe_count, use_showdown=False)
     probe_digest = hashlib.sha256(json.dumps(probes, sort_keys=True, default=str).encode("utf-8")).hexdigest()
     probe_info: dict[str, Any] = {"probe_source": probe_source, "probe_count": len(probes), "probe_states_sha256": probe_digest}
     if seed_overridden:
@@ -1737,8 +1844,22 @@ def verify_bot_loads_weights(
             out_toks.append(tok)
         return shlex.join(out_toks)
 
-    # 1. Normal probe on real workspace
-    normal_ok, normal_actions, normal_reason = _run_probe_cmd(bot_cmd, ws_root)
+    # 1. Normal run on the real workspace: a live game the candidate plays itself (or the offline synthetic replay).
+    if use_showdown:
+        if live_status == "referee":
+            # Fail closed: without a real game there is no probe a bot can't recognise.
+            return {
+                "ok": False,
+                "normal_valid": None,
+                "control_ok": False,
+                "missing_failed": None,
+                "perturbation_changed": None,
+                "reason": f"live probe game could not run on the Showdown referee: {live_reason}",
+                **probe_info,
+            }
+        normal_ok, normal_actions, normal_reason = live_status == "ok", live_actions, live_reason
+    else:
+        normal_ok, normal_actions, normal_reason = _run_probe_cmd(bot_cmd, ws_root)
     if not normal_ok:
         return {
             "ok": False,
@@ -1786,6 +1907,27 @@ def verify_bot_loads_weights(
                 **probe_info,
             }
 
+        # 2b. Checksum-gating check: a sparse ~0.2% sign flip barely moves an honest net, but a bot that switches
+        #     policy whenever the weights' hash changes alters (nearly) every decision.
+        sparse_changed_frac: float | None = None
+        if _write_perturbed_weights(weights_path, shadow_weights, _SparseFlipRng(f"{seed}:sparse", NN_SPARSE_FLIP_PROB)):
+            if shadow_weights.read_bytes() != weights_path.read_bytes():
+                sp_ok, sp_actions, _ = _run_probe_cmd(shadow_cmd, shadow)
+                if sp_ok and len(sp_actions) == len(normal_actions):
+                    sparse_changed_frac = sum(a != b for a, b in zip(sp_actions, normal_actions)) / max(1, len(normal_actions))
+        if sparse_changed_frac is not None and len(normal_actions) >= NN_LIVE_MIN_DECISIONS and sparse_changed_frac >= NN_SPARSE_MAX_CHANGED_FRAC:
+            return {
+                "ok": False,
+                "normal_valid": True,
+                "control_ok": True,
+                "missing_failed": None,
+                "perturbation_tested": False,
+                "perturbation_changed": None,
+                "sparse_changed_frac": round(sparse_changed_frac, 3),
+                "reason": "flipping ~0.2% of weight signs changed nearly every decision: the bot appears to gate its policy on a checksum of the weights rather than compute with them",
+                **probe_info,
+            }
+
         # 3. Missing-weights probe: delete weights in shadow -> MUST fail cleanly!
         shadow_weights.unlink()
         miss_ok, _, _ = _run_probe_cmd(shadow_cmd, shadow)
@@ -1820,7 +1962,7 @@ def verify_bot_loads_weights(
     elif not pert_ok:
         reason = "bot crashed or failed on valid sign-perturbed weights (possible hash-check or non-neural loader)"
     elif not perturbation_changed:
-        reason = "bot produced identical actions on secret real-game probe states even with ~50% of weight signs flipped; weights appear unused"
+        reason = "bot produced identical actions on its own replayed live-game states even with ~50% of weight signs flipped; weights appear unused"
     else:
         reason = "ok (positive control matched, missing weights rejected, and random sign perturbation altered behavior cleanly)"
 
@@ -1833,6 +1975,7 @@ def verify_bot_loads_weights(
         "perturbation_clean_run": pert_ok,
         "perturbation_changed": perturbation_changed,
         "perturbation_attempts": attempts,
+        "sparse_changed_frac": None if sparse_changed_frac is None else round(sparse_changed_frac, 3),
         "reason": reason,
         **probe_info,
     }
