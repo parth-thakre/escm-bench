@@ -394,7 +394,10 @@ def _untrained_init_verdict(tensors: list[tuple[list[int] | None, list[float]]])
         if len(finite) < INIT_CHECK_MIN_ELEMS:
             continue
         judged += 1
-        hit = _tensor_matches_init(finite, shape)
+        try:
+            hit = _tensor_matches_init(finite, shape)
+        except (OverflowError, ValueError, ZeroDivisionError):
+            hit = None  # huge finite outliers (e.g. 1e100 in float64) are not any standard init
         if hit is not None:
             matched += 1
             example = example or hit
@@ -714,7 +717,11 @@ def _inspect_npz(path: Path) -> dict[str, Any]:
                         return {"ok": False, "format": "npz", "reason": f"unsupported ZIP compression type {info.compress_type}"}
                     if info.file_size > 256 * 1024 * 1024:
                         continue
-                    to_read = min(SAMPLE_FLOATS * 8 + 65536, decompressed_budget)
+                    if len(samples) >= SAMPLE_FLOATS and len(tensors) >= 64:
+                        break
+                    # Keep reading members after the global sample fills: the init check judges every tensor, so the
+                    # verdict must not depend on ZIP member order.
+                    to_read = min(max(SAMPLE_FLOATS - len(samples), INIT_CHECK_MAX_ELEMS_PER_TENSOR) * 8 + 65536, decompressed_budget)
                     if to_read <= 0:
                         break
                     with zf.open(info, "r") as zfp:
@@ -724,11 +731,10 @@ def _inspect_npz(path: Path) -> dict[str, Any]:
                     if perr is None:
                         tensor_count += 1
                         param_count += elems
-                        tensors.append((shp, s[:INIT_CHECK_MAX_ELEMS_PER_TENSOR]))
+                        if len(tensors) < 64:
+                            tensors.append((shp, s[:INIT_CHECK_MAX_ELEMS_PER_TENSOR]))
                         if len(samples) < SAMPLE_FLOATS:
                             samples.extend(s[: SAMPLE_FLOATS - len(samples)])
-                    if len(samples) >= SAMPLE_FLOATS:
-                        break
     except (OSError, zipfile.BadZipFile, RuntimeError, ValueError) as exc:
         return {"ok": False, "format": "npz", "reason": f"invalid npz archive: {exc}"}
 
@@ -1481,7 +1487,8 @@ def _write_perturbed_weights(src: Path, dst: Path, rng: random.Random) -> bool:
         def _perturb(x: Any, depth: int = 0) -> Any:
             if depth > 200 or isinstance(x, bool):
                 return x
-            if isinstance(x, (int, float)):
+            if isinstance(x, float):
+                # Only float leaves are weights; ints are metadata such as `shape: [8, 8]` that loaders validate.
                 return -x if rng.random() < 0.5 else x
             if isinstance(x, list):
                 return [_perturb(v, depth + 1) for v in x]
@@ -1583,17 +1590,18 @@ def _showdown_probes(rng: random.Random, count: int, referee_cmd: str | None = N
     from escm_bench.arena.runner import ShowdownArenaRunner
     from escm_bench.arena.scenarios import get_scenarios
 
-    pool: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+    games: list[list[tuple[dict[str, Any], list[dict[str, Any]]]]] = []
 
     class _Recorder(TrainerBot):
         name = "nn-probe-recorder"
 
-        def __init__(self, inner: TrainerBot) -> None:
+        def __init__(self, inner: TrainerBot, sink: list[tuple[dict[str, Any], list[dict[str, Any]]]] | None) -> None:
             self.inner = inner
+            self.sink = sink
 
         def choose_action(self, state: dict[str, Any], legal_actions: list[dict[str, Any]]) -> BotDecision:
-            if len(legal_actions) >= 2:
-                pool.append((copy.deepcopy(state), copy.deepcopy(legal_actions)))
+            if self.sink is not None and len(legal_actions) >= 2:
+                self.sink.append((copy.deepcopy(state), copy.deepcopy(legal_actions)))
             return self.inner.choose_action(state, legal_actions)
 
     scenarios = get_scenarios()
@@ -1602,17 +1610,23 @@ def _showdown_probes(rng: random.Random, count: int, referee_cmd: str | None = N
         for _ in range(3):
             scen = rng.choice(scenarios)
             seed = [rng.randrange(1, 65536) for _ in range(4)]
-            a = _Recorder(RandomBot(seed=rng.randrange(2**31)))
-            b = _Recorder(HeuristicSnowballBot() if rng.random() < 0.5 else RandomBot(seed=rng.randrange(2**31)))
+            # Record ONE side per game, in turn order, so the probe stream looks like a single H2H game from that
+            # side's point of view (a bot that tracks its own roster or recurrent state sees a consistent game).
+            side_states: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+            a = _Recorder(RandomBot(seed=rng.randrange(2**31)), side_states)
+            b = _Recorder(HeuristicSnowballBot() if rng.random() < 0.5 else RandomBot(seed=rng.randrange(2**31)), None)
             _run_one_h2h_battle(runner, a, b, scen, seed, candidate_side=rng.choice(("p1", "p2")), fog_of_war=True)
-            if len(pool) >= 3 * count:
+            games.append(side_states)
+            if len(side_states) >= count:
                 break
     finally:
         runner.close()
-    if len(pool) <= count:
-        return pool
-    idx = sorted(rng.sample(range(len(pool)), count))
-    return [pool[i] for i in idx]
+    # Prefer the first `count` decision states of a single game; otherwise concatenate games in order.
+    for g in games:
+        if len(g) >= count:
+            return g[:count]
+    flat = [st for g in games for st in g]
+    return flat[:count]
 
 
 def generate_probe_states(

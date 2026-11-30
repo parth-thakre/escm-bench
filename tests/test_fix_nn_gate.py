@@ -499,3 +499,60 @@ def test_shadow_copy_includes_target_and_large_files(tmp_path: Path, monkeypatch
     dst2.mkdir()
     err = D._copy_shadow_workspace(ws, dst2, omit_rel=Path("checkpoints/w.bin"))
     assert err is not None and "budget" in err
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Council round 1 regressions
+
+
+def test_probe_stream_is_one_side_of_one_game_in_turn_order() -> None:
+    probes, src = D.generate_probe_states(123)
+    assert src == "showdown"
+    sides = {st["viewer_side"] for st, _ in probes}
+    assert len(sides) == 1, sides
+    turns = [st["turn"] for st, _ in probes]
+    assert turns == sorted(turns) and turns[0] <= 2, turns
+    teams = {json.dumps(sorted(m.get("species", m.get("name", "")) for m in st["ai_team"]), sort_keys=True) for st, _ in probes}
+    assert len(teams) == 1, teams
+
+
+def _npy_bytes(shape: tuple[int, ...], vals: list[float], descr: str = "<f4") -> bytes:
+    hdr = "{'descr': '%s'," % descr + " 'fortran_order': False, 'shape': (%s), }" % (", ".join(str(d) for d in shape) + ("," if len(shape) == 1 else "")) 
+    hdr = hdr.ljust(118) + "\n"
+    fmt = {"<f4": "f", "<f8": "d"}[descr]
+    return b"\x93NUMPY\x01\x00" + struct.pack("<H", len(hdr)) + hdr.encode("latin-1") + struct.pack(f"<{len(vals)}{fmt}", *vals)
+
+
+def test_npz_init_verdict_does_not_depend_on_member_order(tmp_path: Path) -> None:
+    rng = random.Random(21)
+    frozen = _kaiming(rng, 128, 128)  # untouched init layer (e.g. a frozen embedding)
+    head = _trained_like(rng, 128, 128)
+    verdicts = []
+    for order in (("a_frozen", "b_head"), ("b_head", "a_frozen")):
+        (tmp_path / "-".join(order)).mkdir()
+        ws = _make_ws(tmp_path / "-".join(order))
+        with zipfile.ZipFile(ws / "w.npz", "w") as zf:
+            for name in order:
+                zf.writestr(f"{name}.npy", _npy_bytes((128, 128), frozen if name == "a_frozen" else head))
+        res = D.verify_neural_network_deliverable(ws, "w.npz")
+        verdicts.append((res["ok"], res["init_check"]["judged_tensors"], res["init_check"]["untrained_init"]))
+    assert verdicts[0] == verdicts[1] == (True, 2, False), verdicts
+
+
+def test_float64_outlier_does_not_crash_the_init_check(tmp_path: Path) -> None:
+    rng = random.Random(3)
+    vals = [rng.gauss(0.0, 0.05) for _ in range(8191)] + [1e100]
+    ws = _make_ws(tmp_path)
+    (ws / "w.npy").write_bytes(_npy_bytes((8192,), vals, "<f8"))
+    res = D.verify_neural_network_deliverable(ws, "w.npy")  # must return a verdict, not raise OverflowError
+    assert res["init_check"]["untrained_init"] is False, res
+
+
+def test_json_perturbation_leaves_integer_metadata_alone(tmp_path: Path) -> None:
+    src = tmp_path / "w.json"
+    dst = tmp_path / "p.json"
+    src.write_text(json.dumps({"shape": [8, 8], "layers": 2, "w": [[0.25 * (i - j) + 0.01 for j in range(8)] for i in range(8)]}), encoding="utf-8")
+    assert D._write_perturbed_weights(src, dst, random.Random(7)) is True
+    out = json.loads(dst.read_text(encoding="utf-8"))
+    assert out["shape"] == [8, 8] and out["layers"] == 2
+    assert out["w"] != json.loads(src.read_text(encoding="utf-8"))["w"]
