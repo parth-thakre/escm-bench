@@ -531,6 +531,7 @@ def grade_submission(
         "nn_weights_verified": nn_verified,
         "nn_weights_static_ok": bool(nn_check.get("ok")),
         "nn_weights_load_verified": bool(weights_load_check.get("ok")),
+        "nn_untrained_init_suspected": bool(nn_check.get("untrained_init_suspected")),
         "baseline_model": resolved_baseline_name,
         "h2h_win_rate_pct": h2h_win_pct,
         "h2h_legality_pct": h2h_legality,

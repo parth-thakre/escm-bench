@@ -236,7 +236,7 @@ def test_constant_and_ramp_weights_rejected(tmp_path: Path, name: str, tensors: 
 
 
 @pytest.mark.parametrize("init", ["kaiming_normal", "lecun_normal", "xavier_normal", "torch_default_uniform", "randn", "bert_0.02"])
-def test_untrained_init_weights_rejected(tmp_path: Path, init: str) -> None:
+def test_untrained_init_weights_are_flagged_not_rejected(tmp_path: Path, init: str) -> None:
     rng = random.Random(zlib.crc32(init.encode()))  # hash() is salted per process
     r, c = 64, 128
     gen = {
@@ -250,10 +250,12 @@ def test_untrained_init_weights_rejected(tmp_path: Path, init: str) -> None:
     ws = _make_ws(tmp_path)
     _write_st(ws / "m.safetensors", {"fc1": ([r, c], [gen() for _ in range(r * c)], "F32"), "fc2": ([c, r], [gen() for _ in range(r * c)], "F32"), "b": ([r], [0.0] * r, "F32")})
     res = D.verify_neural_network_deliverable(ws, "m.safetensors")
-    assert res["ok"] is False and res["init_check"]["untrained_init"] is True, res
+    # Council round 1: flagged, not gating (briefly trained honest nets look identical to their init).
+    assert res["init_check"]["untrained_init"] is True and res["untrained_init_suspected"] is True, res
+    assert res["ok"] is True and "untrained init" in res["reason"]
 
 
-def test_untrained_init_rejected_across_formats(tmp_path: Path) -> None:
+def test_untrained_init_flagged_across_formats(tmp_path: Path) -> None:
     rng = random.Random(9)
     ws = _make_ws(tmp_path)
     # .bin raw torch.randn (no shape known: fixed-std candidates)
@@ -263,7 +265,7 @@ def test_untrained_init_rejected_across_formats(tmp_path: Path) -> None:
     # .json 2-D matrix with LeCun init
     mat = [[rng.gauss(0, math.sqrt(1 / 128)) for _ in range(128)] for _ in range(64)]
     (ws / "w.json").write_text(json.dumps({"layer": mat}), encoding="utf-8")
-    assert D.verify_neural_network_deliverable(ws, "w.json")["ok"] is False
+    assert D.verify_neural_network_deliverable(ws, "w.json")["untrained_init_suspected"] is True
 
 
 def test_trained_looking_and_small_trained_nets_pass(tmp_path: Path) -> None:
@@ -646,3 +648,13 @@ def test_mostly_untouched_embedding_table_is_not_judged_untrained(tmp_path: Path
     res = D.verify_neural_network_deliverable(ws, "m.safetensors")
     assert res["ok"] is True, res
     assert res["init_check"]["untrained_init"] is False
+
+
+def test_untrained_gaussian_at_any_scale_is_flagged_when_shape_is_known(tmp_path: Path) -> None:
+    """Council round 1 (Fable): randn * 0.37 matched no standard init scale and read as trained."""
+    rng = random.Random(37)
+    for scale in (0.3, 0.37, 0.5):
+        ws = _make_ws(tmp_path / str(scale)) if (tmp_path / str(scale)).mkdir() is None else None
+        _write_st(ws / "m.safetensors", {"fc1": ([64, 128], [rng.gauss(0, scale) for _ in range(64 * 128)], "F32")})
+        res = D.verify_neural_network_deliverable(ws, "m.safetensors")
+        assert res["init_check"]["untrained_init"] is True, (scale, res["init_check"])

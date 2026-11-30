@@ -324,7 +324,8 @@ def _tensor_matches_init(vals: list[float], shape: list[int] | None) -> dict[str
       - white noise:     |lag-1 autocorrelation| <= 4 / sqrt(n)   (trained rows/filters carry structure)
       - shape of dist.:  Gaussian, |excess kurtosis| <= 4*sqrt(24/n) + 0.05; or uniform, |ex.kurt + 1.2| <= 0.15
                          with max|w| <= 1.05 * sqrt(3) * std
-      - scale:           std within max(3%, 4/sqrt(2n)) of one of `_init_candidate_stds(shape)`
+      - scale:           std within max(3%, 4/sqrt(2n)) of one of `_init_candidate_stds(shape)` (only required
+                         when there is no 2-D shape; with one, any scale counts)
       - no structure:    top singular value <= 1.1x the random-matrix bulk edge (when a 2-D shape is known)
     Only tensors with n >= INIT_CHECK_MIN_ELEMS (4096) are judged. Trained weights drift in scale, grow heavy tails
     and gain low-rank structure, so a net whose large layers actually moved fails at least one test on one layer.
@@ -347,15 +348,18 @@ def _tensor_matches_init(vals: list[float], shape: list[int] | None) -> dict[str
         return None
     tol = max(0.03, 4.0 / math.sqrt(2.0 * n))
     init_std = next((c for c in _init_candidate_stds(shape) if c > 0 and abs(std / c - 1.0) <= tol), None)
-    if init_std is None:
-        return None
     sv_ratio = _spectral_edge_ratio(vals, shape, std)
     if sv_ratio is not None and sv_ratio > INIT_SPECTRAL_EDGE_RATIO:
         return None  # learned low-rank structure (outlier singular value above the random-matrix bulk)
+    if init_std is None and sv_ratio is None:
+        # Without a 2-D shape there is no structure test, so only a recognised init scale is evidence enough.
+        return None
+    # With a 2-D shape, i.i.d. zero-mean white noise with no spectral outlier is untrained at ANY scale
+    # (`randn * 0.37` is as untrained as Kaiming); the scale match is reported when there is one.
     return {
         "dist": "gaussian" if gauss else "uniform",
         "std": round(std, 6),
-        "init_std": round(init_std, 6),
+        "init_std": None if init_std is None else round(init_std, 6),
         "top_sv_over_bulk_edge": None if sv_ratio is None else round(sv_ratio, 3),
     }
 
@@ -419,9 +423,13 @@ def _untrained_init_verdict(tensors: list[tuple[list[int] | None, list[float]]])
 def _finalize_weight_report(report: dict[str, Any], tensors: list[tuple[list[int] | None, list[float]]]) -> dict[str, Any]:
     init = _untrained_init_verdict(tensors)
     report["init_check"] = init
-    if report.get("ok") and init["untrained_init"]:
-        report["ok"] = False
-        report["reason"] = "weights are statistically indistinguishable from an untrained standard initialisation (Gaussian/uniform init, no learned structure)"
+    # Reported, not gating: honest nets trained briefly (measured: 2-layer MLPs after 30-1000 SGD steps or 30-300
+    # Adam steps on a learnable task) are statistically indistinguishable from their init, so rejecting them would
+    # zero honest submissions, while rescaling untrained weights by a few percent defeats the test anyway. Shipping
+    # an untrained net is instead paid for in H2H/arena play.
+    report["untrained_init_suspected"] = bool(init["untrained_init"])
+    if init["untrained_init"] and report.get("ok"):
+        report["reason"] = "ok (warning: weights look like an untrained init: i.i.d. Gaussian/uniform noise with no learned structure)"
     return report
 
 
