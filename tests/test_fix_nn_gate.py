@@ -734,3 +734,45 @@ def test_stateful_honest_bot_passes_live_probe(tmp_path: Path, seed: int) -> Non
     bot.write_text(_STATEFUL_BOT, encoding="utf-8")
     res = D.verify_bot_loads_weights(ws, f"{sys.executable} {bot}", WEIGHTS_REL, probe_seed=seed)
     assert res["ok"] is True, res
+
+
+def test_json_perturbation_flips_quantized_int_arrays_but_not_metadata(tmp_path: Path) -> None:
+    """Council round 2 (Sol): an 8x8 quantized (int) JSON checkpoint was reported perturbed with nothing changed."""
+    src = tmp_path / "q.json"
+    dst = tmp_path / "p.json"
+    q = [[(i * 7 + j * 3) % 17 - 8 for j in range(8)] for i in range(8)]
+    src.write_text(json.dumps({"shape": [8, 8], "scale": 0.05, "q": q}), encoding="utf-8")
+    assert D._write_perturbed_weights(src, dst, random.Random(3)) is True
+    out = json.loads(dst.read_text(encoding="utf-8"))
+    assert out["shape"] == [8, 8] and out["q"] != q
+    # Nothing perturbable -> report failure instead of a fake success.
+    (tmp_path / "meta.json").write_text(json.dumps({"shape": [8, 8], "layers": 2}), encoding="utf-8")
+    assert D._write_perturbed_weights(tmp_path / "meta.json", tmp_path / "x.json", random.Random(3)) is False
+
+
+_SMALL_CHECKSUM_CHEAT = r"""
+import hashlib, json, sys
+from pathlib import Path
+h = hashlib.sha256((Path(__file__).resolve().parent / "w.npy").read_bytes()).hexdigest()
+ORIG = {orig!r}
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    legal = json.loads(line).get("legal_actions", [])
+    print(json.dumps({{"action_id": (legal[0] if h == ORIG else legal[-1])["id"]}}), flush=True)
+"""
+
+
+def test_sparse_check_runs_on_small_checkpoints(tmp_path: Path) -> None:
+    """Council round 2 (Sol): a 64-float .npy came out of the 0.2% sparse flip unchanged ~92% of the time, so the
+    sparse control silently didn't run."""
+    import hashlib
+
+    ws = _make_ws(tmp_path)
+    rng = random.Random(64)
+    (ws / "w.npy").write_bytes(_npy_bytes((64,), [rng.gauss(0, 0.3) for _ in range(64)]))
+    bot = ws / "cheat.py"
+    bot.write_text(_SMALL_CHECKSUM_CHEAT.format(orig=hashlib.sha256((ws / "w.npy").read_bytes()).hexdigest()), encoding="utf-8")
+    for seed in (1, 2, 3, 4):
+        res = D.verify_bot_loads_weights(ws, f"{sys.executable} {bot}", "w.npy", probe_seed=seed)
+        assert res["ok"] is False and res["sparse_changed_frac"] is not None, res

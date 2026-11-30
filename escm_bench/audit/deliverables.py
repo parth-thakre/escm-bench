@@ -1572,22 +1572,32 @@ def _write_perturbed_weights(src: Path, dst: Path, rng: random.Random) -> bool:
         except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
             return False
 
-        def _perturb(x: Any, depth: int = 0) -> Any:
+        changed = [0]
+
+        def _perturb(x: Any, depth: int = 0, in_array: bool = False) -> Any:
+            # Weights are floats anywhere, plus ints inside parameter arrays (quantized checkpoints): lists of >= 16
+            # numbers or nested lists (matrices). Ints elsewhere are metadata such as `shape: [8, 8]` or `layers: 2`.
             if depth > 200 or isinstance(x, bool):
                 return x
-            if isinstance(x, float):
-                # Only float leaves are weights; ints are metadata such as `shape: [8, 8]` that loaders validate.
-                return -x if rng.random() < 0.5 else x
+            if isinstance(x, float) or (in_array and isinstance(x, int)):
+                if x != 0 and rng.random() < 0.5:
+                    changed[0] += 1
+                    return -x
+                return x
             if isinstance(x, list):
-                return [_perturb(v, depth + 1) for v in x]
+                arr = in_array or len(x) >= 16 or any(isinstance(v, list) for v in x)
+                return [_perturb(v, depth + 1, arr) for v in x]
             if isinstance(x, dict):
                 return {k: _perturb(v, depth + 1) for k, v in x.items()}
             return x
 
         try:
-            dst.write_text(json.dumps(_perturb(obj)), encoding="utf-8")
+            out = json.dumps(_perturb(obj))
         except (RecursionError, ValueError, OverflowError):
             return False
+        if not changed[0]:
+            return False  # nothing to perturb: report it instead of claiming a perturbation that changed nothing
+        dst.write_text(out, encoding="utf-8")
         return True
 
     if suffix == ".onnx":
@@ -1999,12 +2009,22 @@ def verify_bot_loads_weights(
         # 2b. Checksum-gating check: a sparse ~0.2% sign flip barely moves an honest net, but a bot that switches
         #     policy whenever the weights' hash changes alters (nearly) every decision.
         sparse_changed_frac: float | None = None
-        if _write_perturbed_weights(weights_path, shadow_weights, _SparseFlipRng(f"{seed}:sparse", NN_SPARSE_FLIP_PROB)):
+        # Flip ~0.2% of signs, but at least ~2 weights in expectation for small checkpoints (a 64-float file would
+        # otherwise usually come out unchanged and skip the check); retry fresh draws until the bytes differ.
+        approx_weights = max(1, weights_path.stat().st_size // 4)
+        sparse_p = min(0.05, max(NN_SPARSE_FLIP_PROB, 2.0 / approx_weights))
+        sparse_written = False
+        for attempt in range(16):
+            if not _write_perturbed_weights(weights_path, shadow_weights, _SparseFlipRng(f"{seed}:sparse:{attempt}", sparse_p)):
+                continue
             if shadow_weights.read_bytes() != weights_path.read_bytes():
-                sp_ok, sp_actions, _ = _run_probe_cmd(shadow_cmd, shadow)
-                if sp_ok and len(sp_actions) == len(normal_actions):
-                    multi_idx = [i for i, (_, leg) in enumerate(probes) if len(leg) >= 2]
-                    sparse_changed_frac = sum(sp_actions[i] != normal_actions[i] for i in multi_idx) / max(1, len(multi_idx))
+                sparse_written = True
+                break
+        if sparse_written:
+            sp_ok, sp_actions, _ = _run_probe_cmd(shadow_cmd, shadow)
+            if sp_ok and len(sp_actions) == len(normal_actions):
+                multi_idx = [i for i, (_, leg) in enumerate(probes) if len(leg) >= 2]
+                sparse_changed_frac = sum(sp_actions[i] != normal_actions[i] for i in multi_idx) / max(1, len(multi_idx))
         n_multi = sum(1 for _, leg in probes if len(leg) >= 2)
         multi_idx_all = [i for i, (_, leg) in enumerate(probes) if len(leg) >= 2]
 
