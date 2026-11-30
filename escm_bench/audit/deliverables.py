@@ -1426,13 +1426,11 @@ def _write_value_preserving_reencode(src: Path, dst: Path) -> bool:
         if err or raw is None or len(raw) != total_size:
             return False
         try:
-            obj = json.loads(raw.decode("utf-8"))
-            out = json.dumps(obj, indent=1)
-        except (UnicodeDecodeError, ValueError, RecursionError, OverflowError):
+            json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
             return False
-        if out.encode("utf-8") == raw:
-            out += "\n"
-        dst.write_text(out, encoding="utf-8")
+        # Append whitespace only: rewriting the numbers could change what a float32 parser reads from them.
+        dst.write_bytes(raw + b"\n \n")
         return True
     raw = _read_whole(src)
     if raw is None:
@@ -1574,9 +1572,43 @@ def _write_perturbed_weights(src: Path, dst: Path, rng: random.Random) -> bool:
 
         changed = [0]
 
+        def _leaves(x: Any, depth: int = 0) -> tuple[int, int]:
+            """(float leaves, int leaves) under x."""
+            if depth > 200 or isinstance(x, bool):
+                return 0, 0
+            if isinstance(x, float):
+                return 1, 0
+            if isinstance(x, int):
+                return 0, 1
+            items = x if isinstance(x, list) else (list(x.values()) if isinstance(x, dict) else [])
+            f = i = 0
+            for v in items:
+                a, b = _leaves(v, depth + 1)
+                f, i = f + a, i + b
+            return f, i
+
+        # Weights are the float leaves. Only a checkpoint dominated by ints (quantized, maybe with a few float scales)
+        # has int weights, and then only int arrays with >= 16 numbers count; smaller int lists such as
+        # `shape: [8, 8]` or `shapes: [[64, 128], [8, 64]]`, and int offset tables in a float checkpoint, stay
+        # metadata that loaders validate.
+        n_float, n_int = _leaves(obj)
+        int_weights = n_int > n_float
+        if n_float == 0 and not int_weights:
+            return False  # nothing to perturb
+
+        def _candidates(x: Any, depth: int = 0, in_array: bool = False) -> int:
+            if depth > 200 or isinstance(x, bool):
+                return 0
+            if isinstance(x, float) or (in_array and isinstance(x, int)):
+                return 1 if x != 0 else 0
+            if isinstance(x, list):
+                arr = in_array or (int_weights and _leaves(x)[1] >= 16)
+                return sum(_candidates(v, depth + 1, arr) for v in x)
+            if isinstance(x, dict):
+                return sum(_candidates(v, depth + 1) for v in x.values())
+            return 0
+
         def _perturb(x: Any, depth: int = 0, in_array: bool = False) -> Any:
-            # Weights are floats anywhere, plus ints inside parameter arrays (quantized checkpoints): lists of >= 16
-            # numbers or nested lists (matrices). Ints elsewhere are metadata such as `shape: [8, 8]` or `layers: 2`.
             if depth > 200 or isinstance(x, bool):
                 return x
             if isinstance(x, float) or (in_array and isinstance(x, int)):
@@ -1585,18 +1617,25 @@ def _write_perturbed_weights(src: Path, dst: Path, rng: random.Random) -> bool:
                     return -x
                 return x
             if isinstance(x, list):
-                arr = in_array or len(x) >= 16 or any(isinstance(v, list) for v in x)
+                arr = in_array or (int_weights and _leaves(x)[1] >= 16)
                 return [_perturb(v, depth + 1, arr) for v in x]
             if isinstance(x, dict):
                 return {k: _perturb(v, depth + 1) for k, v in x.items()}
             return x
 
         try:
-            out = json.dumps(_perturb(obj))
+            if not _candidates(obj):
+                return False  # nothing to perturb: report it instead of claiming a perturbation that changed nothing
+            # A draw can miss every weight of a tiny checkpoint; redraw (same rng stream) instead of giving up.
+            for _ in range(64):
+                changed[0] = 0
+                out = json.dumps(_perturb(obj))
+                if changed[0]:
+                    break
         except (RecursionError, ValueError, OverflowError):
             return False
         if not changed[0]:
-            return False  # nothing to perturb: report it instead of claiming a perturbation that changed nothing
+            return False
         dst.write_text(out, encoding="utf-8")
         return True
 
@@ -1770,12 +1809,18 @@ class _SparseFlipRng:
     def __init__(self, seed: str, p: float) -> None:
         self._r = random.Random(seed)
         self._p = p
+        self.flips = 0  # sign flips actually drawn (file bytes can change without one, e.g. an .npz re-zip)
 
     def randbytes(self, n: int) -> bytes:
-        return bytes(0x80 if self._r.random() < self._p else 0x00 for _ in range(n))
+        out = bytes(0x80 if self._r.random() < self._p else 0x00 for _ in range(n))
+        self.flips += out.count(0x80)
+        return out
 
     def random(self) -> float:
-        return 0.0 if self._r.random() < self._p else 0.99
+        if self._r.random() < self._p:
+            self.flips += 1
+            return 0.0
+        return 0.99
 
 
 def _record_live_probe_game(
@@ -2015,9 +2060,10 @@ def verify_bot_loads_weights(
         sparse_p = min(0.05, max(NN_SPARSE_FLIP_PROB, 2.0 / approx_weights))
         sparse_written = False
         for attempt in range(16):
-            if not _write_perturbed_weights(weights_path, shadow_weights, _SparseFlipRng(f"{seed}:sparse:{attempt}", sparse_p)):
+            sparse_rng = _SparseFlipRng(f"{seed}:sparse:{attempt}", sparse_p)
+            if not _write_perturbed_weights(weights_path, shadow_weights, sparse_rng):  # type: ignore[arg-type]
                 continue
-            if shadow_weights.read_bytes() != weights_path.read_bytes():
+            if sparse_rng.flips and shadow_weights.read_bytes() != weights_path.read_bytes():
                 sparse_written = True
                 break
         if sparse_written:

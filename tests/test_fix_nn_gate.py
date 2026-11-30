@@ -776,3 +776,49 @@ def test_sparse_check_runs_on_small_checkpoints(tmp_path: Path) -> None:
     for seed in (1, 2, 3, 4):
         res = D.verify_bot_loads_weights(ws, f"{sys.executable} {bot}", "w.npy", probe_seed=seed)
         assert res["ok"] is False and res["sparse_changed_frac"] is not None, res
+
+
+def test_json_perturbation_keeps_shape_tables_and_offsets_in_float_checkpoints(tmp_path: Path) -> None:
+    """Council round 3 (Fable F4, Sol): nested `shapes` and long int `offsets` lists in a float checkpoint are
+    metadata; flipping them made honest loaders exit."""
+    rng = random.Random(5)
+    src = tmp_path / "w.json"
+    meta = {"shapes": [[8, 4], [2, 8]], "offsets": list(range(0, 68, 4))}
+    src.write_text(json.dumps({**meta, "w": [rng.gauss(0, 0.3) for _ in range(48)]}), encoding="utf-8")
+    for seed in range(20):
+        dst = tmp_path / f"p{seed}.json"
+        assert D._write_perturbed_weights(src, dst, random.Random(seed)) is True
+        out = json.loads(dst.read_text(encoding="utf-8"))
+        assert out["shapes"] == meta["shapes"] and out["offsets"] == meta["offsets"]
+
+
+def test_json_perturbation_redraws_instead_of_reporting_unsupported(tmp_path: Path) -> None:
+    """Council round 3 (Sol): a draw that missed every nonzero weight of a tiny checkpoint ended the mask loop."""
+    src = tmp_path / "w.json"
+    src.write_text(json.dumps({"w": [0.0] * 63 + [0.5]}), encoding="utf-8")
+    for seed in range(30):
+        dst = tmp_path / f"p{seed}.json"
+        assert D._write_perturbed_weights(src, dst, random.Random(seed)) is True
+        assert json.loads(dst.read_text(encoding="utf-8"))["w"][-1] == -0.5
+
+
+def test_json_reencode_does_not_rewrite_numbers(tmp_path: Path) -> None:
+    """Council round 3 (Sol): re-dumping rewrote `1.0000000596046447753906249` to a token a float32 parser reads
+    differently. The re-encode now only appends whitespace."""
+    src = tmp_path / "w.json"
+    text = '{"w": [1.0000000596046447753906249, -0.25]}'
+    src.write_text(text, encoding="utf-8")
+    dst = tmp_path / "r.json"
+    assert D._write_value_preserving_reencode(src, dst) is True
+    out = dst.read_text(encoding="utf-8")
+    assert out.startswith(text) and out != text and out[len(text):].strip() == ""
+
+
+def test_sparse_rng_counts_real_flips_for_zipped_checkpoints(tmp_path: Path) -> None:
+    """Council round 3 (Sol): an .npz re-zip changes bytes even when the sparse draw flipped nothing."""
+    src = tmp_path / "w.npz"
+    with zipfile.ZipFile(src, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("w.npy", _npy_bytes((64,), [0.1 * (i - 32) for i in range(64)]))
+    rng = D._SparseFlipRng("none", 0.0)
+    assert D._write_perturbed_weights(src, tmp_path / "p.npz", rng) is True  # type: ignore[arg-type]
+    assert rng.flips == 0
