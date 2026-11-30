@@ -647,7 +647,9 @@ def grade_engine(
                 perf_fuzz_count,
                 base_seed=fuzz_seed,
                 exclude_seeds={actual_fuzz_seed} if actual_fuzz_seed is not None else set(),
-                referee_cmd=referee_cmd,
+                # Same oracle as the parity fuzz pass (bundled fuzz traces), even with a custom referee, so an
+                # engine that passes fuzz parity can't lose throughput to an oracle disagreement.
+                referee_cmd=None,
             )
         else:
             # Custom / external-golden suites run with --fuzz 0 time only the suite's own cases (repeated), so
@@ -703,7 +705,9 @@ def grade_engine(
         base_suite = f"custom-referee-{suite_hash}"
     else:
         base_suite = f"gen7-official-{fuzz_start_idx}mech+{effective_fuzz}fuzz-{suite_hash}"
-    suite_key = f"{base_suite} | {iso_tag} | {cpu_tag} | r{repeats}"
+    # Fresh-fuzz timing and cacheable suite-case repeats are different workloads: never rank them together.
+    perf_tag = f"r{repeats}" if repeats <= 1 else (f"r{repeats}fresh" if perf_fuzz_seeds else f"r{repeats}repeat")
+    suite_key = f"{base_suite} | {iso_tag} | {cpu_tag} | {perf_tag}"
 
     elapsed_s = round(time.perf_counter() - t0, 3)
     summary = {
