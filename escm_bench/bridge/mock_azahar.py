@@ -468,6 +468,10 @@ class MockAzaharServer:
                         self._stale_since_post.append(
                             {"resp_seq": mb_now["resp_seq"], "req_seq": self.req_seq, "write_seq": self._write_seq}
                         )
+                        if self.req_seq != 0:
+                            # Like the real hook, ignore an answer whose nonce doesn't match and keep the live
+                            # request posted, so a late answer can't clear req_ready for the request after it.
+                            struct.pack_into("<II", reg.buf, MAILBOX_OFF + 4, 1, 0)
                 return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
 
             return struct.pack("<4I", ver, req_id, req_type, 0)

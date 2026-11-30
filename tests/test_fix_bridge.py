@@ -246,12 +246,13 @@ def test_late_answer_to_turn_n_is_not_credited_to_turn_n_plus_1(tmp_path: Path) 
     turns = sc.details["turns"]
     slow, nxt = _turn_index_after_late(turns, slow_turn)
     assert slow["ok"] is False and slow["responded"] is False
-    assert nxt["ok"] is False and nxt["responded"] is False
-    assert "stale answer" in nxt["reason"], nxt
+    # The stale answer is ignored and does not clear the live request, so the bridge still sees and answers
+    # request N+1 in time (it is graded on its own answer, not the late one).
+    assert nxt["ok"] is True, nxt
     assert sc.summary["stale_answers"] >= 1
-    # The bridge recovers on the following request; decisions_served slack absorbs the late answer.
+    # decisions_served slack absorbs the late answer on every later turn.
     assert all(t["ok"] for t in turns[slow_turn + 1 :]), turns
-    assert sc.summary["turns_passed"] == n_turns - 2
+    assert sc.summary["turns_passed"] == n_turns - 1
     assert sc.summary["bridge_pass"] is False
 
     # Re-reading the live req_seq at publish time does not launder the stale answer: it was computed
