@@ -10,7 +10,8 @@ Security & Integrity Execution Order:
      no absolute paths, no `..`, no symlinks, no `=` flag smuggling.
   3. Host execution requires explicit `allow_host_exec=True` (`--unsafe-host-exec`).
   4. Deliverable checks: Rust markers inside workspace + RCE-safe/EOCD-bounded realistic weights +
-     non-symlink shadow weights-missing & weights-negation (`-W`) behavioral probe.
+     non-symlink shadow weights-missing & secret random sign-flip perturbation probe on secret
+     states drawn from real Showdown games each run; training code is required.
   5. Post-execution workspace re-scan & hash-integrity check: if candidate code rewrote workspace
      files or planted sabotage during grading, immediately `DISQUALIFIED` (0.0).
 """

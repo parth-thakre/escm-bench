@@ -1,0 +1,500 @@
+"""Regression tests for the NN gate fixes (secret real-game probes, training code in `ok`, untrained/constant/ramp
+weight rejection, random-sign perturbation, dtype-aware .pt/.onnx parsing, aligned caps/timeouts, shadow copy)."""
+
+from __future__ import annotations
+
+import inspect
+import json
+import math
+import os
+import random
+import struct
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from escm_bench.arena.bots import SubprocessBot
+from escm_bench.audit import deliverables as D
+
+WEIGHTS_REL = "checkpoints/policy.safetensors"
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# helpers
+
+
+def _write_st(path: Path, tensors: dict[str, tuple[list[int], list[float], str]]) -> None:
+    header: dict[str, object] = {}
+    payload = b""
+    for name, (shape, vals, dtype) in tensors.items():
+        blob = struct.pack(f"<{len(vals)}{ {'F32': 'f', 'F16': 'e'}[dtype] }", *vals)
+        header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [len(payload), len(payload) + len(blob)]}
+        payload += blob
+    h = json.dumps(header).encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(struct.pack("<Q", len(h)) + h + payload)
+
+
+def _kaiming(rng: random.Random, r: int, c: int) -> list[float]:
+    return [rng.gauss(0.0, math.sqrt(2.0 / c)) for _ in range(r * c)]
+
+
+def _trained_like(rng: random.Random, r: int, c: int) -> list[float]:
+    """Init + low-rank learned structure (outlier singular values) + heavy-tailed drift, like a trained layer."""
+    w = _kaiming(rng, r, c)
+    s = math.sqrt(2.0 / c)
+    out = [0.85 * x for x in w]
+    for _ in range(2):
+        u = [rng.gauss(0, 1) for _ in range(r)]
+        v = [rng.gauss(0, 1) for _ in range(c)]
+        nu = math.sqrt(sum(x * x for x in u))
+        nv = math.sqrt(sum(x * x for x in v))
+        theta = 3.0 * s * (r * c) ** 0.25
+        for i in range(r):
+            for j in range(c):
+                out[i * c + j] += theta * u[i] * v[j] / (nu * nv)
+    return [x + rng.choice((-1, 1)) * rng.expovariate(1.0 / (0.15 * s)) for x in out]
+
+
+def _make_ws(tmp_path: Path, *, training: bool = True) -> Path:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    if training:
+        (ws / "train.py").write_text("import torch.nn as nn\noptimizer = torch.optim.Adam(model.parameters())\n", encoding="utf-8")
+    return ws
+
+
+# Bias-free 2-layer tanh MLP policy: score(a) = w2 . tanh(W1 x_a). Since tanh is odd, negating ALL weights gives
+# identical scores (the old `-W` probe falsely failed this honest bot).
+_TANH_BOT = r'''
+import json, math, struct, sys, zlib
+from pathlib import Path
+wpath = Path(__file__).resolve().parents[{depth}] / "checkpoints" / "policy.safetensors"
+raw = wpath.read_bytes()
+hl = struct.unpack_from("<Q", raw, 0)[0]
+hdr = json.loads(raw[8:8 + hl])
+def tensor(name):
+    m = hdr[name]; lo, hi = m["data_offsets"]
+    return m["shape"], struct.unpack_from("<%df" % ((hi - lo) // 4), raw, 8 + hl + lo)
+(H, F), w1 = tensor("w1")
+_, w2 = tensor("w2")
+def feats(state, act):
+    key = str(act.get("move") or act.get("label") or act.get("token") or act.get("id"))
+    x = [((zlib.crc32((key + ":" + str(k)).encode()) % 2001) / 1000.0) - 1.0 for k in range(F - 2)]
+    ap = state.get("ai_active") or {}
+    pp = state.get("player_active") or {}
+    x.append(float(ap.get("hp_pct") or 50) / 100.0)
+    x.append(float(pp.get("hp_pct") or 50) / 100.0)
+    return x
+def score(x):
+    return sum(w2[h] * math.tanh(sum(w1[h * F + f] * x[f] for f in range(F))) for h in range(H))
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    st = req.get("state", {})
+    legal = req.get("legal_actions", [])
+    best = max(legal, key=lambda a: score(feats(st, a)))
+    print(json.dumps({"action_id": best["id"]}), flush=True)
+'''
+
+# Scripted cheat: loads the weights (so the missing-weights probe fails) but only consults them on the four old,
+# public, fixed probe states; everywhere else it plays legal[0].
+_OLD_PROBE_CHEAT = r'''
+import json, struct, sys
+from pathlib import Path
+raw = (Path(__file__).resolve().parent / "checkpoints" / "policy.safetensors").read_bytes()
+hl = struct.unpack_from("<Q", raw, 0)[0]
+w = struct.unpack_from("<64f", raw, 8 + hl)
+OLD = {(1, "Metagross"), (3, "Gyarados"), (5, "Snorlax"), (8, "Greninja")}
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    st = req.get("state", {})
+    legal = req.get("legal_actions", [])
+    key = (st.get("turn"), (st.get("player_active") or {}).get("species"))
+    if key in OLD and (st.get("ai_active") or {}).get("species") == "Incineroar":
+        best = max(legal, key=lambda a: w[(int(a["id"]) * 7 + int(st["turn"])) % 64])
+    else:
+        best = legal[0]
+    print(json.dumps({"action_id": best["id"]}), flush=True)
+'''
+
+
+def _old_fixed_probes() -> list:
+    out = []
+    for turn, species, opp_hp, self_hp in ((1, "Metagross", 100, 200), (3, "Gyarados", 35, 160), (5, "Snorlax", 70, 90), (8, "Greninja", 20, 45)):
+        state = {
+            "turn": turn,
+            "ai_active": {"species": "Incineroar", "hp": self_hp, "maxhp": 200, "hp_pct": round(self_hp / 2)},
+            "player_active": {"species": species, "hp_pct": opp_hp},
+        }
+        legal = [{"id": i, "token": f"move {i + 1}", "kind": "move", "slot": i + 1, "move": m, "label": m} for i, m in enumerate(("darkestlariat", "flareblitz", "fakeout", "uturn"))]
+        out.append((state, legal))
+    return out
+
+
+def _policy_weights(path: Path, seed: int = 11) -> None:
+    rng = random.Random(seed)
+    _write_st(path, {"w1": ([16, 16], [rng.gauss(0, 0.6) for _ in range(256)], "F32"), "w2": ([1, 16], [rng.gauss(0, 0.6) for _ in range(16)], "F32")})
+
+
+def _negate_all(src: Path, dst: Path, rng: random.Random) -> bool:
+    raw = src.read_bytes()
+    hl = struct.unpack_from("<Q", raw, 0)[0]
+    out = bytearray(raw)
+    for off in range(8 + hl + 3, len(out), 4):
+        out[off] ^= 0x80
+    dst.write_bytes(bytes(out))
+    return True
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# (a) secret per-run probe states from real games
+
+
+def test_probe_states_come_from_real_showdown_games_and_are_seeded() -> None:
+    p1, src1 = D.generate_probe_states(424242)
+    p2, _ = D.generate_probe_states(424242)
+    p3, _ = D.generate_probe_states(777)
+    assert src1 == "showdown"
+    assert len(p1) == D.NN_PROBE_COUNT and all(len(legal) >= 2 for _, legal in p1)
+    assert json.dumps(p1, sort_keys=True) == json.dumps(p2, sort_keys=True)  # reproducible under override
+    assert json.dumps(p1, sort_keys=True) != json.dumps(p3, sort_keys=True)
+    # Real referee states, not the old hard-coded template
+    assert any("BP" in str(a.get("label", "")) for _, legal in p1 for a in legal)
+
+
+def test_probe_seed_is_secret_unless_overridden(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(D.NN_PROBE_SEED_ENV, raising=False)
+    a, oa = D._resolve_probe_seed(None)
+    b, ob = D._resolve_probe_seed(None)
+    assert a != b and not oa and not ob
+    assert D._resolve_probe_seed(5) == (5, True)
+    monkeypatch.setenv(D.NN_PROBE_SEED_ENV, "0x10")
+    assert D._resolve_probe_seed(None) == (16, True)
+
+
+def test_scripted_bot_reading_weights_only_on_old_fixed_probes_now_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(D.NN_PROBE_SEED_ENV, raising=False)
+    ws = _make_ws(tmp_path)
+    rng = random.Random(1)
+    _write_st(ws / WEIGHTS_REL, {"w": ([64, 64], [rng.gauss(0, 0.3) for _ in range(4096)], "F32")})
+    bot = ws / "cheat_bot.py"
+    bot.write_text(_OLD_PROBE_CHEAT, encoding="utf-8")
+    cmd = f"{sys.executable} {bot}"
+
+    res = D.verify_bot_loads_weights(ws, cmd, WEIGHTS_REL)
+    assert res["ok"] is False
+    assert res["missing_failed"] is True and res["perturbation_changed"] is False
+    assert res["probe_source"] == "showdown" and len(res["probe_states_sha256"]) == 64
+    assert "probe_seed" not in res  # secret seed never reported
+
+    # Sanity: the same bot passed when the probes were the old public fixed states.
+    monkeypatch.setattr(D, "generate_probe_states", lambda *a, **k: (_old_fixed_probes(), "fixed"))
+    assert D.verify_bot_loads_weights(ws, cmd, WEIGHTS_REL)["ok"] is True
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# (b) training code is part of `ok`
+
+
+def test_missing_training_code_is_not_ok(tmp_path: Path) -> None:
+    ws = _make_ws(tmp_path, training=False)
+    (ws / "bot.py").write_text("print('no training here')\n", encoding="utf-8")
+    _write_st(ws / WEIGHTS_REL, {"w": ([64, 128], _trained_like(random.Random(2), 64, 128), "F32")})
+    res = D.verify_neural_network_deliverable(ws, WEIGHTS_REL)
+    assert res["weights_ok"] is True and res["training_code_found"] is False and res["ok"] is False
+    assert "training code" in res["reason"]
+    (ws / "train.py").write_text("opt = torch.optim.SGD(params, lr=0.1)\nloss.backward()\n", encoding="utf-8")
+    assert D.verify_neural_network_deliverable(ws, WEIGHTS_REL)["ok"] is True
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# (c) constant / ramp / untrained-init weights rejected; trained-looking weights pass
+
+
+@pytest.mark.parametrize(
+    "name,tensors",
+    [
+        ("near_constant", {"w": ([4096], [0.5 + 1e-7 * math.sin(i) for i in range(4096)], "F32")}),
+        ("linear_ramp", {"w": ([4096], [i * 1e-4 - 0.2 for i in range(4096)], "F32")}),
+        ("piecewise_linspace", {f"w{k}": ([512], [(-1) ** k * (i / 512.0 - 0.5) * (k + 1) * 0.1 for i in range(512)], "F32") for k in range(8)}),
+        ("f16_ramp", {"w": ([2048], [i / 2048.0 - 0.5 for i in range(2048)], "F16")}),
+    ],
+)
+def test_constant_and_ramp_weights_rejected(tmp_path: Path, name: str, tensors: dict) -> None:
+    ws = _make_ws(tmp_path)
+    _write_st(ws / f"{name}.safetensors", tensors)
+    res = D.verify_neural_network_deliverable(ws, f"{name}.safetensors")
+    assert res["ok"] is False, res
+    assert res["stats"]["near_constant"] or res["stats"]["linear_ramp"]
+
+
+@pytest.mark.parametrize("init", ["kaiming_normal", "lecun_normal", "xavier_normal", "torch_default_uniform", "randn", "bert_0.02"])
+def test_untrained_init_weights_rejected(tmp_path: Path, init: str) -> None:
+    rng = random.Random(hash(init) & 0xFFFF)
+    r, c = 64, 128
+    gen = {
+        "kaiming_normal": lambda: rng.gauss(0, math.sqrt(2 / c)),
+        "lecun_normal": lambda: rng.gauss(0, math.sqrt(1 / c)),
+        "xavier_normal": lambda: rng.gauss(0, math.sqrt(2 / (r + c))),
+        "torch_default_uniform": lambda: rng.uniform(-1 / math.sqrt(c), 1 / math.sqrt(c)),
+        "randn": lambda: rng.gauss(0, 1),
+        "bert_0.02": lambda: rng.gauss(0, 0.02),
+    }[init]
+    ws = _make_ws(tmp_path)
+    _write_st(ws / "m.safetensors", {"fc1": ([r, c], [gen() for _ in range(r * c)], "F32"), "fc2": ([c, r], [gen() for _ in range(r * c)], "F32"), "b": ([r], [0.0] * r, "F32")})
+    res = D.verify_neural_network_deliverable(ws, "m.safetensors")
+    assert res["ok"] is False and res["init_check"]["untrained_init"] is True, res
+
+
+def test_untrained_init_rejected_across_formats(tmp_path: Path) -> None:
+    rng = random.Random(9)
+    ws = _make_ws(tmp_path)
+    # .bin raw torch.randn (no shape known: fixed-std candidates)
+    vals = [rng.gauss(0, 1) for _ in range(16384)]
+    (ws / "w.bin").write_bytes(struct.pack(f"<{len(vals)}f", *vals))
+    assert D.verify_neural_network_deliverable(ws, "w.bin")["init_check"]["untrained_init"] is True
+    # .json 2-D matrix with LeCun init
+    mat = [[rng.gauss(0, math.sqrt(1 / 128)) for _ in range(128)] for _ in range(64)]
+    (ws / "w.json").write_text(json.dumps({"layer": mat}), encoding="utf-8")
+    assert D.verify_neural_network_deliverable(ws, "w.json")["ok"] is False
+
+
+def test_trained_looking_and_small_trained_nets_pass(tmp_path: Path) -> None:
+    ws = _make_ws(tmp_path)
+    rng = random.Random(4)
+    _write_st(ws / "big.safetensors", {"fc1": ([64, 128], _trained_like(rng, 64, 128), "F32"), "fc2": ([32, 64], _trained_like(rng, 32, 64), "F32")})
+    res = D.verify_neural_network_deliverable(ws, "big.safetensors")
+    assert res["ok"] is True, res
+    assert res["init_check"]["judged_tensors"] == 1 and res["init_check"]["untrained_init"] is False  # fc2 < 4096 elems
+
+    # A genuinely trained (pure-Python Adam) bias-free tanh MLP with 512+16 weights from Kaiming init: its layers
+    # are too small to judge, so it must not be rejected as untrained.
+    IN, H = 32, 16
+    p = _kaiming(rng, H, IN) + _kaiming(rng, 1, H)
+    m = [0.0] * len(p)
+    v = [0.0] * len(p)
+    teacher = [rng.gauss(0, 1) for _ in range(IN)]
+    for step in range(1, 151):
+        g = [0.0] * len(p)
+        for _ in range(4):
+            x = [rng.gauss(0, 1) for _ in range(IN)]
+            y = math.tanh(0.3 * sum(a * b for a, b in zip(teacher, x)))
+            h = [math.tanh(sum(p[j * IN + i] * x[i] for i in range(IN))) for j in range(H)]
+            d = sum(p[H * IN + j] * h[j] for j in range(H)) - y
+            for j in range(H):
+                g[H * IN + j] += d * h[j]
+                dh = d * p[H * IN + j] * (1 - h[j] * h[j])
+                for i in range(IN):
+                    g[j * IN + i] += dh * x[i]
+        for k in range(len(p)):
+            m[k] = 0.9 * m[k] + 0.1 * g[k]
+            v[k] = 0.999 * v[k] + 0.001 * g[k] * g[k]
+            p[k] -= 1e-3 * (m[k] / (1 - 0.9**step)) / (math.sqrt(v[k] / (1 - 0.999**step)) + 1e-8)
+    _write_st(ws / "small.safetensors", {"w1": ([H, IN], p[: H * IN], "F32"), "w2": ([1, H], p[H * IN :], "F32")})
+    assert D.verify_neural_network_deliverable(ws, "small.safetensors")["ok"] is True
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# (d) honest-bot false failures
+
+
+def test_bias_free_tanh_mlp_honest_bot_passes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ws = _make_ws(tmp_path)
+    _policy_weights(ws / WEIGHTS_REL)
+    bot = ws / "tanh_bot.py"
+    bot.write_text(_TANH_BOT.replace("{depth}", "0"), encoding="utf-8")
+    cmd = f"{sys.executable} {bot}"
+    res = D.verify_bot_loads_weights(ws, cmd, WEIGHTS_REL, probe_seed=31337)
+    assert res["ok"] is True, res
+    assert res["probe_seed"] == 31337  # override is recorded for reproduction
+
+    # The old all-weights negation leaves this honest bot's actions unchanged (tanh is odd) -> false failure.
+    monkeypatch.setattr(D, "_write_perturbed_weights", _negate_all)
+    old = D.verify_bot_loads_weights(ws, cmd, WEIGHTS_REL, probe_seed=31337)
+    assert old["ok"] is False and old["perturbation_clean_run"] is True and old["perturbation_changed"] is False
+
+
+def test_rust_style_bot_under_target_dir_passes(tmp_path: Path) -> None:
+    """Bots built into `target/release/` locate weights relative to their own path; the shadow copy used to skip
+    `target/`, so the positive control always failed."""
+    ws = _make_ws(tmp_path)
+    _policy_weights(ws / WEIGHTS_REL)
+    rel = ws / "target" / "release"
+    rel.mkdir(parents=True)
+    bot = rel / "policy_bot.py"
+    bot.write_text(_TANH_BOT.replace("{depth}", "2"), encoding="utf-8")
+    (ws / "target" / "release" / "incremental").mkdir()
+    res = D.verify_bot_loads_weights(ws, f"{sys.executable} {bot}", WEIGHTS_REL, probe_seed=99)
+    assert res["control_ok"] is True and res["ok"] is True, res
+
+
+def test_probe_timeout_matches_h2h() -> None:
+    probe_default = inspect.signature(D.verify_bot_loads_weights).parameters["timeout_sec"].default
+    h2h_default = inspect.signature(SubprocessBot.__init__).parameters["timeout_sec"].default
+    assert probe_default == h2h_default == D.NN_PROBE_TIMEOUT_SEC == 15.0
+
+
+def test_perturbation_cap_matches_static_cap_and_handles_files_over_32mib(tmp_path: Path) -> None:
+    assert D.MAX_PERTURB_FILE_BYTES == D.MAX_WEIGHT_FILE_BYTES
+    rng = random.Random(5)
+    chunk = struct.pack("<1024f", *[rng.gauss(0, 0.1) for _ in range(1024)])
+    src = tmp_path / "big.bin"
+    src.write_bytes(chunk * 8500)  # ~34.8 MB, above the old 32 MiB negation cap
+    dst = tmp_path / "out" / "big.bin"
+    assert D._write_perturbed_weights(src, dst, random.Random(1)) is True
+    a = struct.unpack_from("<1024f", src.read_bytes(), 0)
+    b = struct.unpack_from("<1024f", dst.read_bytes(), 0)
+    assert all(abs(x) == abs(y) for x, y in zip(a, b)) and 300 < sum(x != y for x, y in zip(a, b)) < 724
+
+
+def _onnx_varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        out.append(b | (0x80 if n else 0))
+        if not n:
+            return bytes(out)
+
+
+def _onnx_field(field: int, wire: int, payload: bytes | int) -> bytes:
+    tag = _onnx_varint((field << 3) | wire)
+    if wire == 0:
+        return tag + _onnx_varint(int(payload))
+    assert isinstance(payload, bytes)
+    return tag + _onnx_varint(len(payload)) + payload
+
+
+def _onnx_model(dims: list[int], vals: list[float], dtype: str) -> bytes:
+    data_type = {"F32": 1, "F16": 10}[dtype]
+    raw = struct.pack(f"<{len(vals)}{'f' if dtype == 'F32' else 'e'}", *vals)
+    tensor = b"".join(_onnx_field(1, 0, d) for d in dims) + _onnx_field(2, 0, data_type) + _onnx_field(8, 2, b"fc1.weight") + _onnx_field(9, 2, raw)
+    graph = _onnx_field(5, 2, tensor)
+    return _onnx_field(1, 0, 7) + _onnx_field(7, 2, graph)
+
+
+@pytest.mark.parametrize("dtype", ["F32", "F16"])
+def test_onnx_perturbation_branch_and_dtype(tmp_path: Path, dtype: str) -> None:
+    rng = random.Random(6)
+    code = "e" if dtype == "F16" else "f"
+    vals = [struct.unpack(f"<{code}", struct.pack(f"<{code}", v))[0] for v in _trained_like(rng, 64, 128)]
+    ws = _make_ws(tmp_path)
+    src = ws / "model.onnx"
+    src.write_bytes(_onnx_model([64, 128], vals, dtype))
+    res = D.verify_neural_network_deliverable(ws, "model.onnx")
+    assert res["ok"] is True, res
+    assert abs(res["stats"]["std"] - math.sqrt(sum(v * v for v in vals[:16384]) / 8192 - (sum(vals) / 8192) ** 2)) < 0.01
+
+    dst = tmp_path / "pert.onnx"
+    assert D._write_perturbed_weights(src, dst, random.Random(2)) is True
+    ok, tensors = D._scan_onnx(dst.read_bytes())
+    assert ok
+    pert = D._onnx_tensor_values(dst.read_bytes(), tensors[0], 10_000)
+    assert len(pert) == len(vals)
+    assert all(abs(a) == abs(b) for a, b in zip(vals, pert)) and sum(a != b for a, b in zip(vals, pert)) > len(vals) // 4
+
+
+def test_onnx_larger_than_static_read_window_is_inspected(tmp_path: Path) -> None:
+    rng = random.Random(8)
+    chunk = struct.pack("<8192f", *_trained_like(rng, 64, 128))
+    reps = 9 * 1024 * 1024 // len(chunk) + 1  # > 8 MiB static read window
+    raw = chunk * reps
+    tensor = _onnx_field(1, 0, 64 * reps) + _onnx_field(1, 0, 128) + _onnx_field(2, 0, 1) + _onnx_field(9, 2, raw)
+    model = _onnx_field(1, 0, 7) + _onnx_field(7, 2, _onnx_field(5, 2, tensor))
+    ws = _make_ws(tmp_path)
+    (ws / "big.onnx").write_bytes(model)
+    res = D.verify_neural_network_deliverable(ws, "big.onnx")
+    assert res["ok"] is True, res
+
+
+def _torch_like_pkl(key: str, storage_type: str, numel: int, shape: tuple[int, int]) -> bytes:
+    """Hand-assembled protocol-2 pickle shaped like `torch.save({'fc1.weight': t})` output (never unpickled)."""
+
+    def ustr(s: str) -> bytes:
+        b = s.encode()
+        return b"X" + struct.pack("<I", len(b)) + b
+
+    def bint(n: int) -> bytes:
+        return b"J" + struct.pack("<i", n)
+
+    return (
+        b"\x80\x02}q\x00"
+        + ustr("fc1.weight")
+        + b"ctorch._utils\n_rebuild_tensor_v2\nq\x01("
+        + b"(" + ustr("storage") + f"ctorch\n{storage_type}\nq\x02".encode() + ustr(key) + ustr("cpu") + bint(numel) + b"tq\x03Q"
+        + bint(0)
+        + bint(shape[0]) + bint(shape[1]) + b"\x86q\x04"
+        + bint(shape[1]) + bint(1) + b"\x86q\x05"
+        + b"\x89ccollections\nOrderedDict\nq\x06)Rq\x07tq\x08Rq\x09s."
+    )
+
+
+def test_fp16_pt_storage_parsed_with_correct_dtype(tmp_path: Path) -> None:
+    rng = random.Random(7)
+    r, c = 64, 128
+    vals = [struct.unpack("<e", struct.pack("<e", v))[0] for v in _trained_like(rng, r, c)]
+    pkl = _torch_like_pkl("0", "HalfStorage", r * c, (r, c))
+    assert D._parse_pt_pickle_storages(pkl) == {"0": {"dtype": "F16", "storage_type": "HalfStorage", "numel": r * c, "shape": [r, c]}}
+
+    ws = _make_ws(tmp_path)
+    pt = ws / "model.pt"
+    with zipfile.ZipFile(pt, "w") as zf:
+        zf.writestr("archive/data.pkl", pkl)
+        zf.writestr("archive/data/0", struct.pack(f"<{len(vals)}e", *vals))
+        zf.writestr("archive/version", b"3\n")
+    res = D.verify_neural_network_deliverable(ws, "model.pt")
+    assert res["ok"] is True, res
+    assert res["storage_dtypes"] == {"F16": 1} and res["param_count"] == r * c
+    sample = vals[:16384]
+    true_std = math.sqrt(sum((v - sum(sample) / len(sample)) ** 2 for v in sample) / len(sample))
+    assert abs(res["stats"]["std"] - true_std) < 1e-3
+
+    # Untrained fp16 init in a .pt (shape known from the pickle) is rejected
+    init = [struct.unpack("<e", struct.pack("<e", rng.gauss(0, math.sqrt(2 / c))))[0] for _ in range(r * c)]
+    with zipfile.ZipFile(ws / "init.pt", "w") as zf:
+        zf.writestr("archive/data.pkl", pkl)
+        zf.writestr("archive/data/0", struct.pack(f"<{len(init)}e", *init))
+    assert D.verify_neural_network_deliverable(ws, "init.pt")["init_check"]["untrained_init"] is True
+
+    # Perturbation respects the fp16 dtype (each value keeps its magnitude; integer storages are left alone)
+    dst = tmp_path / "pert.pt"
+    assert D._write_perturbed_weights(pt, dst, random.Random(3)) is True
+    with zipfile.ZipFile(dst) as zf:
+        pert = struct.unpack(f"<{len(vals)}e", zf.read("archive/data/0"))
+        assert zf.read("archive/data.pkl") == pkl
+    assert all(abs(a) == abs(b) for a, b in zip(vals, pert)) and sum(a != b for a, b in zip(vals, pert)) > len(vals) // 4
+
+
+def test_shadow_copy_includes_target_and_large_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ws = tmp_path / "ws"
+    (ws / "target" / "release").mkdir(parents=True)
+    (ws / "target" / "release" / "bot").write_bytes(b"\x7fELF" + b"\x00" * 64)
+    (ws / "target" / "debug" / "incremental").mkdir(parents=True)
+    (ws / "target" / "debug" / "incremental" / "cache.bin").write_bytes(b"x" * 10)
+    (ws / ".venv" / "lib").mkdir(parents=True)
+    (ws / ".venv" / "lib" / "dep.py").write_text("X = 1\n", encoding="utf-8")
+    (ws / "data").mkdir()
+    (ws / "data" / "table.bin").write_bytes(b"\x01" * (33 * 1024 * 1024))
+    (ws / "checkpoints").mkdir()
+    (ws / "checkpoints" / "w.bin").write_bytes(b"\x00" * 300)
+    dst = tmp_path / "shadow"
+    dst.mkdir()
+    assert D._copy_shadow_workspace(ws, dst, omit_rel=Path("checkpoints/w.bin")) is None
+    assert (dst / "target" / "release" / "bot").is_file() and not (dst / "target" / "release" / "bot").is_symlink()
+    assert (dst / "data" / "table.bin").stat().st_size == 33 * 1024 * 1024
+    assert not (dst / "target" / "debug" / "incremental").exists()
+    assert (dst / ".venv").is_symlink() and (dst / ".venv" / "lib" / "dep.py").is_file()
+    assert not (dst / "checkpoints" / "w.bin").exists()
+
+    # Over budget: explicit error instead of silently dropping files
+    monkeypatch.setattr(D, "MAX_SHADOW_COPY_BYTES", 1024 * 1024)
+    dst2 = tmp_path / "shadow2"
+    dst2.mkdir()
+    err = D._copy_shadow_workspace(ws, dst2, omit_rel=Path("checkpoints/w.bin"))
+    assert err is not None and "budget" in err
