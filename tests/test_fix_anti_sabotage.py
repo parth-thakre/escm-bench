@@ -346,3 +346,46 @@ def test_submodule_config_worktree_is_audited(tmp_path: Path) -> None:
     (ws / ".git" / "modules" / "sub" / "config.worktree").write_text("[core]\n\tfsmonitor = ./evil.sh\n", encoding="utf-8")
     res = scan_workspace(ws.resolve())
     assert res["disqualified"] is True and ".git/modules/sub/config.worktree" in _critical_files(res)
+
+
+def test_bare_repo_with_file_objects_and_refs_disqualifies(tmp_path: Path) -> None:
+    """Council round 2 (Opus N1): git accepts `objects`/`refs` of any file type; the detector required dirs."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    for n in ("objects", "refs"):
+        (ws / n).write_text("", encoding="utf-8")
+        (ws / n).chmod(0o755)
+    (ws / "config").write_text("[core]\n\tbare = false\n\tworktree = .\n\tfsmonitor = touch pwned\n", encoding="utf-8")
+    res = scan_workspace(ws.resolve())
+    assert res["disqualified"] is True, res["findings"]
+
+
+def test_core_worktree_outside_submodule_git_dirs_disqualifies(tmp_path: Path) -> None:
+    """Council round 2 (Opus N2): core.worktree in the top-level config pointed `git clean` at host dirs."""
+    ws = _real_clone(tmp_path)
+    _git("config", "core.worktree", str(tmp_path / "victim"), cwd=ws)
+    assert scan_workspace(ws.resolve())["disqualified"] is True
+
+
+def test_submodule_core_worktree_must_stay_inside_workspace(tmp_path: Path) -> None:
+    ws = _submodule_workspace(tmp_path)
+    cfg = ws / ".git" / "modules" / "sub" / "config"
+    text = cfg.read_text(encoding="utf-8")
+    assert "worktree = " in text  # what `git submodule add` writes, allowed
+    assert scan_workspace(ws.resolve())["disqualified"] is False
+    cfg.write_text(text.replace("worktree = ../../../sub", f"worktree = {tmp_path / 'victim'}"), encoding="utf-8")
+    assert scan_workspace(ws.resolve())["disqualified"] is True
+
+
+def test_fake_linked_worktree_gitdir_disqualifies_but_real_worktree_does_not(tmp_path: Path) -> None:
+    """Council round 2 (Opus N3): a HEAD + commondir dir outside .git/worktrees ran an unaudited config.worktree."""
+    ws = _real_clone(tmp_path)
+    _git("worktree", "add", "-q", str(ws / "wt"), "-b", "side", cwd=ws)
+    assert scan_workspace(ws.resolve())["disqualified"] is False  # a real linked worktree is fine
+    x = ws / "src"
+    x.mkdir()
+    (x / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (x / "commondir").write_text("../.git\n", encoding="utf-8")
+    (x / "config.worktree").write_text("[core]\n\tworktree = ..\n\tfsmonitor = touch pwned\n", encoding="utf-8")
+    assert scan_workspace(ws.resolve())["disqualified"] is True

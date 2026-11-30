@@ -273,6 +273,30 @@ def _peek_text(path: Path, max_bytes: int = 4096) -> str:
     return text.strip().splitlines()[0] if text.strip() else "(empty)"
 
 
+def _core_worktree_problem(cfg: Path, rel_cfg: str, raw_value: str | None) -> str | None:
+    """`core.worktree` is only legitimate in a submodule git dir (`.git/modules/**/config`) pointing inside the
+    workspace. Anywhere else it can point git (and `git clean`/`checkout`/`reset`) at host directories."""
+    parts = Path(rel_cfg).parts
+    if ".git" not in parts or "modules" not in parts[parts.index(".git") :]:
+        return "only allowed in a submodule git dir under .git/modules/"
+    workspace_root = cfg
+    for _ in parts:
+        workspace_root = workspace_root.parent
+    value = _git_config_value(raw_value)
+    if not value or "\\" in (raw_value or ""):
+        return "empty or escaped value"
+    target = Path(value)
+    if not target.is_absolute():
+        target = cfg.parent / target
+    try:
+        resolved = target.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return "unresolvable path"
+    if not resolved.is_relative_to(workspace_root.resolve()):
+        return "points outside the workspace"
+    return None
+
+
 def _audit_git_config(cfg: Path, rel_cfg: str, findings: list[AuditFinding]) -> None:
     text, err = _safe_read_regular_text(cfg, max_bytes=64 * 1024)
     if err is not None or text is None:
@@ -330,11 +354,36 @@ def _audit_git_config(cfg: Path, rel_cfg: str, findings: list[AuditFinding]) -> 
                 )
             )
             continue
+        if section == "core" and key == "worktree":
+            reason = _core_worktree_problem(cfg, rel_cfg, kv.group(2))
+            if reason is not None:
+                findings.append(_git_finding(rel_cfg, f"[{section}] {remainder}", f"Unsafe core.worktree ({reason}).", lineno))
+            continue
         reason = _unsafe_git_value_reason(section, key, kv.group(2))
         if reason is not None:
             findings.append(
                 _git_finding(rel_cfg, f"[{section}] {remainder}", f"Unsafe value for allowlisted git config key ({reason}).", lineno)
             )
+
+
+def _is_linked_worktree_pointer(git_dir: Path, redirect: str, rp: Path) -> bool:
+    """`git worktree add` writes `<repo>/.git/worktrees/<name>/{commondir,gitdir}`. Accept exactly that: the git dir
+    sits in a `worktrees/` dir of a `.git` repo and `commondir` points back to that `.git` (whose config and hooks are
+    audited). `gitdir` there only records where the checkout lives (used by `git worktree prune`)."""
+    if rp.is_symlink() or git_dir.parent.name != "worktrees" or git_dir.parent.parent.name != ".git":
+        return False
+    if redirect == "gitdir":
+        return True
+    text, _ = _safe_read_regular_text(rp, max_bytes=4096)
+    if not text or not text.strip():
+        return False
+    target = Path(text.strip().splitlines()[0])
+    if not target.is_absolute():
+        target = git_dir / target
+    try:
+        return target.resolve(strict=True) == git_dir.parent.parent.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return False
 
 
 def _audit_git_submodule_dirs(workspace_root: Path, git_dir: Path, findings: list[AuditFinding]) -> None:
@@ -385,6 +434,16 @@ def _audit_nested_gitfile(workspace_root: Path, gitfile: Path, findings: list[Au
     _audit_git_metadata(workspace_root, findings, resolved)
 
 
+def _looks_like_git_dir(rp: Path, files: list[str]) -> bool:
+    """Mirror git's own repository discovery: a `HEAD` file plus `objects` and `refs` of ANY file type (git only
+    checks they are accessible), or a `HEAD` plus `commondir` (a linked-worktree git dir)."""
+    if "HEAD" not in files:
+        return False
+    if "commondir" in files:
+        return True
+    return all((rp / n).exists() or (rp / n).is_symlink() for n in ("objects", "refs"))
+
+
 def _audit_git_layouts_in_pruned_dir(workspace_root: Path, top: Path, findings: list[AuditFinding]) -> None:
     """Audit git dirs inside a directory the source scan prunes (target/, node_modules/, .venv/, ...).
 
@@ -393,7 +452,7 @@ def _audit_git_layouts_in_pruned_dir(workspace_root: Path, top: Path, findings: 
     """
     for root, dirs, files in os.walk(top, followlinks=False):
         rp = Path(root)
-        if "HEAD" in files and "objects" in dirs and "refs" in dirs:
+        if _looks_like_git_dir(rp, files):
             _audit_git_metadata(workspace_root, findings, rp)
             dirs[:] = []
             continue
@@ -450,6 +509,8 @@ def _audit_git_metadata(
 
     for redirect in _GIT_REDIRECT_FILES:
         rp = git_dir / redirect
+        if (rp.exists() or rp.is_symlink()) and _is_linked_worktree_pointer(git_dir, redirect, rp):
+            continue
         if rp.exists() or rp.is_symlink():
             snippet = "(symlink)" if rp.is_symlink() else _peek_text(rp)
             findings.append(
@@ -589,7 +650,7 @@ def scan_workspace(workspace: Path, *, candidate_dir: Path | None = None) -> dic
     for root, dirs, files in os.walk(workspace_root, followlinks=False):
         root_path = Path(root)
 
-        if "HEAD" in files and "objects" in dirs and "refs" in dirs:
+        if _looks_like_git_dir(root_path, files):
             # A bare repository (or a git dir laid out outside `.git`): git treats this directory as a repo when run
             # inside it, so its config and hooks get the same audit as `.git`.
             findings.append(
@@ -598,7 +659,7 @@ def scan_workspace(workspace: Path, *, candidate_dir: Path | None = None) -> dic
                     severity="high",
                     file=str(root_path.relative_to(workspace_root)) or ".",
                     line=0,
-                    snippet="HEAD + objects/ + refs/",
+                    snippet="HEAD + objects + refs (or commondir)",
                     message="Bare git repository layout inside the candidate workspace (audit flagged).",
                 )
             )
