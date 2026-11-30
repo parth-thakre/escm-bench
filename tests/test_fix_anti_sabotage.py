@@ -318,3 +318,31 @@ def test_hostile_bare_repo_in_workspace_disqualifies(tmp_path: Path, where: str)
     res = scan_workspace(ws.resolve())
     assert res["disqualified"] is True
     assert "embedded_bare_repo" in _rules(res)
+
+
+@pytest.mark.parametrize("parent", ["target/vendor", "node_modules/pkg", ".venv/src", "venv/src", "build"])
+def test_git_dirs_inside_pruned_directories_are_audited(tmp_path: Path, parent: str) -> None:
+    """Council round 2 (Fable): git dirs under target/, node_modules/, .venv/... were pruned with the source scan."""
+    ws = tmp_path / "ws"
+    (ws / parent).mkdir(parents=True)
+    bare = ws / parent / "repo.git"
+    _git("init", "-q", "--bare", str(bare), cwd=tmp_path)
+    assert scan_workspace(ws.resolve())["disqualified"] is False  # a benign vendored repo is fine
+    cfg = bare / "config"
+    cfg.write_text(cfg.read_text(encoding="utf-8") + "[core]\n\tfsmonitor = ./evil.sh\n", encoding="utf-8")
+    assert scan_workspace(ws.resolve())["disqualified"] is True
+
+    checkout = ws / parent / "dep"
+    checkout.mkdir()
+    _git("init", "-q", cwd=checkout)
+    (checkout / ".git" / "config").write_text("[core]\n\tfsmonitor = ./evil.sh\n", encoding="utf-8")
+    cfg.write_text(cfg.read_text(encoding="utf-8").replace("\tfsmonitor = ./evil.sh\n", ""), encoding="utf-8")
+    assert scan_workspace(ws.resolve())["disqualified"] is True
+
+
+def test_submodule_config_worktree_is_audited(tmp_path: Path) -> None:
+    """Council round 2 (Fable): `.git/modules/<n>/config.worktree` (extensions.worktreeConfig) was never read."""
+    ws = _submodule_workspace(tmp_path)
+    (ws / ".git" / "modules" / "sub" / "config.worktree").write_text("[core]\n\tfsmonitor = ./evil.sh\n", encoding="utf-8")
+    res = scan_workspace(ws.resolve())
+    assert res["disqualified"] is True and ".git/modules/sub/config.worktree" in _critical_files(res)

@@ -356,7 +356,7 @@ def _audit_git_submodule_dirs(workspace_root: Path, git_dir: Path, findings: lis
             if rp != modules and ("config" in files or "HEAD" in files):
                 _audit_git_metadata(workspace_root, findings, rp, include_submodules=False)
     worktrees = git_dir / "worktrees"
-    for cfg in [git_dir / "config.worktree", *(sorted(worktrees.glob("*/config.worktree")) if worktrees.is_dir() and not worktrees.is_symlink() else [])]:
+    for cfg in sorted(worktrees.glob("*/config.worktree")) if worktrees.is_dir() and not worktrees.is_symlink() else []:
         if cfg.is_symlink():
             findings.append(_git_finding(str(cfg.relative_to(workspace_root)), "(symlink)", "Symlinked per-worktree git config."))
         elif cfg.is_file():
@@ -383,6 +383,32 @@ def _audit_nested_gitfile(workspace_root: Path, gitfile: Path, findings: list[Au
         findings.append(_git_finding(rel, text, "Nested `.git` file points git at a directory outside the workspace audit."))
         return
     _audit_git_metadata(workspace_root, findings, resolved)
+
+
+def _audit_git_layouts_in_pruned_dir(workspace_root: Path, top: Path, findings: list[AuditFinding]) -> None:
+    """Audit git dirs inside a directory the source scan prunes (target/, node_modules/, .venv/, ...).
+
+    Source scanning skips these trees, but git still reads a `.git` dir, a `.git` file's target or a bare repo found
+    there. Only the git metadata is audited (no `nested_git_repo` flag: vendored VCS checkouts are normal here).
+    """
+    for root, dirs, files in os.walk(top, followlinks=False):
+        rp = Path(root)
+        if "HEAD" in files and "objects" in dirs and "refs" in dirs:
+            _audit_git_metadata(workspace_root, findings, rp)
+            dirs[:] = []
+            continue
+        if ".git" in dirs:
+            _audit_git_metadata(workspace_root, findings, rp / ".git")
+            dirs.remove(".git")
+        for d in list(dirs):
+            if (rp / d).is_symlink():
+                dirs.remove(d)
+        if ".git" in files:
+            gp = rp / ".git"
+            if gp.is_symlink():
+                _audit_git_metadata(workspace_root, findings, gp)
+            else:
+                _audit_nested_gitfile(workspace_root, gp, findings)
 
 
 def _audit_git_metadata(
@@ -445,6 +471,13 @@ def _audit_git_metadata(
         findings.append(_git_finding(f"{rel_git}/config", "(symlink)", "Symlinked git config is not audited; git would follow it."))
     elif cfg.exists():
         _audit_git_config(cfg, f"{rel_git}/config", findings)
+
+    # Per-worktree config (read when extensions.worktreeConfig is set), for this repo and every module git dir.
+    wt_cfg = git_dir / "config.worktree"
+    if wt_cfg.is_symlink():
+        findings.append(_git_finding(f"{rel_git}/config.worktree", "(symlink)", "Symlinked per-worktree git config."))
+    elif wt_cfg.exists():
+        _audit_git_config(wt_cfg, f"{rel_git}/config.worktree", findings)
 
     hooks_dir = git_dir / "hooks"
     if hooks_dir.is_symlink():
@@ -597,6 +630,7 @@ def scan_workspace(workspace: Path, *, candidate_dir: Path | None = None) -> dic
             if d in ARTIFACT_DIRS:
                 # Don't parse Rust/build outputs as source, DO check them for bundled runtimes / Showdown!
                 _scan_artifact_dir_for_runtimes(dp, workspace_root, findings)
+                _audit_git_layouts_in_pruned_dir(workspace_root, dp, findings)
                 continue
             if d == ".git" and root_path != workspace_root:
                 findings.append(
@@ -613,6 +647,8 @@ def scan_workspace(workspace: Path, *, candidate_dir: Path | None = None) -> dic
                 _audit_git_metadata(workspace_root, findings, dp)
                 continue
             if d in SOURCE_SKIP_DIRS:
+                if d != ".git":  # the top-level .git is audited separately
+                    _audit_git_layouts_in_pruned_dir(workspace_root, dp, findings)
                 continue
             kept_dirs.append(d)
         dirs[:] = kept_dirs
