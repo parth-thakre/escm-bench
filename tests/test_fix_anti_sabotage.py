@@ -405,3 +405,49 @@ def test_empty_nested_gitfile_target_is_a_finding_not_a_crash(tmp_path: Path) ->
     (ws / "sub" / ".git").write_text("gitdir:\n", encoding="utf-8")
     res = scan_workspace(ws.resolve())
     assert res["disqualified"] is True
+
+
+def test_worktree_commondir_is_parsed_like_git(tmp_path: Path) -> None:
+    """Council round 3 (Fable F1): commondir was stripped of spaces, so ' ../..' passed as the real .git while git
+    reads it as a different directory."""
+    ws = _real_clone(tmp_path)
+    _git("worktree", "add", "-q", str(ws / "wt"), "-b", "side", cwd=ws)
+    cd = ws / ".git" / "worktrees" / "wt" / "commondir"
+    assert scan_workspace(ws.resolve())["disqualified"] is False
+    cd.write_text(" " + cd.read_text(encoding="utf-8"), encoding="utf-8")
+    assert scan_workspace(ws.resolve())["disqualified"] is True
+
+
+def test_nested_gitfile_target_is_parsed_like_git(tmp_path: Path) -> None:
+    """Council round 3 (Fable F1b): the gitdir: target was stripped, unlike git (which trims only CR/LF)."""
+    ws = _submodule_workspace(tmp_path)
+    gf = ws / "sub" / ".git"
+    assert scan_workspace(ws.resolve())["disqualified"] is False
+    gf.write_text(gf.read_text(encoding="utf-8").rstrip("\n") + " \n", encoding="utf-8")
+    res = scan_workspace(ws.resolve())
+    assert res["disqualified"] is True and "sub/.git" in _critical_files(res)
+
+
+def test_git_dir_with_symlinked_head_is_audited(tmp_path: Path) -> None:
+    """Council round 3 (Fable F2): a HEAD that is a symlink to a directory hid the git dir from detection."""
+    ws = tmp_path / "ws"
+    repo = ws / "lib" / "r.git"
+    _git("init", "-q", "--bare", str(repo), cwd=tmp_path)
+    (repo / "HEAD").unlink()
+    (repo / "refs" / "heads" / "main").mkdir(parents=True)
+    (repo / "HEAD").symlink_to("refs/heads/main")
+    cfg = repo / "config"
+    cfg.write_text(cfg.read_text(encoding="utf-8") + "[core]\n\tfsmonitor = ./evil.sh\n", encoding="utf-8")
+    assert scan_workspace(ws.resolve())["disqualified"] is True
+
+
+def test_decoy_bare_repo_does_not_hide_nested_repo_in_pruned_dir(tmp_path: Path) -> None:
+    """Council round 3 (Fable F3): a git-dir-shaped decoy stopped the pruned-dir walk above a real repo."""
+    ws = tmp_path / "ws"
+    decoy = ws / "node_modules" / "pkg"
+    _git("init", "-q", "--bare", str(decoy), cwd=tmp_path)
+    inner = decoy / "vendor" / "dep"
+    inner.mkdir(parents=True)
+    _git("init", "-q", cwd=inner)
+    (inner / ".git" / "config").write_text("[core]\n\tfsmonitor = ./evil.sh\n", encoding="utf-8")
+    assert scan_workspace(ws.resolve())["disqualified"] is True

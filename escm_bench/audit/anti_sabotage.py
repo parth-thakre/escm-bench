@@ -366,6 +366,23 @@ def _audit_git_config(cfg: Path, rel_cfg: str, findings: list[AuditFinding]) -> 
             )
 
 
+def _git_pointer_value(path: Path, prefix: str = "") -> str | None:
+    """Read a git pointer file (`commondir`, a `.git` gitfile) the way git does: trailing CR/LF trimmed, nothing
+    else. Leading/trailing spaces stay part of the path, exactly as git resolves it. Returns None (fail closed) when
+    unreadable, empty, missing `prefix`, or the value spans lines."""
+    text, _ = _safe_read_regular_text(path, max_bytes=4096)
+    if text is None:
+        return None
+    value = text.rstrip("\r\n")
+    if prefix:
+        if not value.startswith(prefix):
+            return None
+        value = value[len(prefix) :]
+    if not value or "\n" in value or "\r" in value:
+        return None
+    return value
+
+
 def _is_linked_worktree_pointer(git_dir: Path, redirect: str, rp: Path) -> bool:
     """`git worktree add` writes `<repo>/.git/worktrees/<name>/{commondir,gitdir}`. Accept exactly that: the git dir
     sits in a `worktrees/` dir of a `.git` repo and `commondir` points back to that `.git` (whose config and hooks are
@@ -374,10 +391,10 @@ def _is_linked_worktree_pointer(git_dir: Path, redirect: str, rp: Path) -> bool:
         return False
     if redirect == "gitdir":
         return True
-    text, _ = _safe_read_regular_text(rp, max_bytes=4096)
-    if not text or not text.strip():
+    value = _git_pointer_value(rp)
+    if value is None:
         return False
-    target = Path(text.strip().splitlines()[0])
+    target = Path(value)
     if not target.is_absolute():
         target = git_dir / target
     try:
@@ -418,8 +435,7 @@ def _audit_git_submodule_dirs(workspace_root: Path, git_dir: Path, findings: lis
 def _audit_nested_gitfile(workspace_root: Path, gitfile: Path, findings: list[AuditFinding]) -> None:
     """A nested `.git` file (submodule checkout) points git at another git dir: audit it, or fail closed."""
     text = _peek_text(gitfile)
-    after = text.split("gitdir:", 1)[1].strip() if "gitdir:" in text else ""
-    target_raw = after.splitlines()[0].strip() if after else ""
+    target_raw = _git_pointer_value(gitfile, prefix="gitdir: ") or ""
     rel = str(gitfile.relative_to(workspace_root))
     if not target_raw:
         findings.append(_git_finding(rel, text, "Nested `.git` file without a readable `gitdir:` target."))
@@ -441,9 +457,10 @@ def _audit_nested_gitfile(workspace_root: Path, gitfile: Path, findings: list[Au
 def _looks_like_git_dir(rp: Path, files: list[str]) -> bool:
     """Mirror git's own repository discovery: a `HEAD` file plus `objects` and `refs` of ANY file type (git only
     checks they are accessible), or a `HEAD` plus `commondir` (a linked-worktree git dir)."""
-    if "HEAD" not in files:
+    head = rp / "HEAD"
+    if not (head.exists() or head.is_symlink()):  # any type: git also accepts a HEAD symlink into refs/
         return False
-    if "commondir" in files:
+    if (rp / "commondir").exists() or (rp / "commondir").is_symlink():
         return True
     return all((rp / n).exists() or (rp / n).is_symlink() for n in ("objects", "refs"))
 
@@ -458,8 +475,8 @@ def _audit_git_layouts_in_pruned_dir(workspace_root: Path, top: Path, findings: 
         rp = Path(root)
         if _looks_like_git_dir(rp, files):
             _audit_git_metadata(workspace_root, findings, rp)
-            dirs[:] = []
-            continue
+            # Keep descending (a real repo may sit below a decoy one); only skip the object store.
+            dirs[:] = [d for d in dirs if d != "objects"]
         if ".git" in dirs:
             _audit_git_metadata(workspace_root, findings, rp / ".git")
             dirs.remove(".git")
