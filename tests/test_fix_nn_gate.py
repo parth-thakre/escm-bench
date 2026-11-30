@@ -11,6 +11,7 @@ import random
 import struct
 import sys
 import zipfile
+import zlib
 from pathlib import Path
 
 import pytest
@@ -236,7 +237,7 @@ def test_constant_and_ramp_weights_rejected(tmp_path: Path, name: str, tensors: 
 
 @pytest.mark.parametrize("init", ["kaiming_normal", "lecun_normal", "xavier_normal", "torch_default_uniform", "randn", "bert_0.02"])
 def test_untrained_init_weights_rejected(tmp_path: Path, init: str) -> None:
-    rng = random.Random(hash(init) & 0xFFFF)
+    rng = random.Random(zlib.crc32(init.encode()))  # hash() is salted per process
     r, c = 64, 128
     gen = {
         "kaiming_normal": lambda: rng.gauss(0, math.sqrt(2 / c)),
