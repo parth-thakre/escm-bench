@@ -8,6 +8,19 @@ and reply semantics:
     HEAP (`0x08000000..0x10000000`), valid on both O3DS and N3DS.
   - Randomized USUM `momiji` PID and process list ordering per server instance (no hardcoded PIDs).
   - Atomic publication snapshot captured under lock at the exact moment `resp_ready` transitions to 1.
+  - Per-request `req_seq` nonce: every posted request carries a fresh, unpredictable non-zero token at
+    mailbox `+0x18`; the bridge must echo it into `resp_seq` (`+0x14`) before (or in the same write as)
+    `resp_ready=1`. A publication whose `resp_seq` does not match the live request (a late answer to an
+    earlier request) is counted as stale and never latched as the current turn's answer.
+
+Mailbox layout (`Battle.cro + 0x13BF80`, `<7I`, 28 bytes used of 0x40):
+  +0x00 magic             bridge writes 0x4D435345 ("ESCM") at install, 0 at uninstall
+  +0x04 req_ready         emulator sets 1 per request; bridge clears to 0 when answering
+  +0x08 resp_ready        bridge sets 1 AFTER btl::BattleAi, decisions_served and resp_seq are written
+  +0x0C battle_ai_ptr     emulator writes pointer to live btl::BattleAi per request
+  +0x10 decisions_served  bridge increments by 1 per answered request
+  +0x14 resp_seq          bridge echoes the req_seq of the request it is answering
+  +0x18 req_seq           emulator writes a fresh per-request nonce (bridge must not modify)
 """
 
 from __future__ import annotations
@@ -47,6 +60,11 @@ CODE_CAVE_SIZE = 0x600
 MAILBOX_OFF = 0x13BF80
 MAILBOX_SIZE = 0x40
 MAILBOX_MAGIC = 0x4D435345  # "ESCM" little-endian
+MAILBOX_FMT = "<7I"  # magic, req_ready, resp_ready, battle_ai_ptr, decisions_served, resp_seq, req_seq
+MAILBOX_USED_SIZE = struct.calcsize(MAILBOX_FMT)  # 28
+MAILBOX_SERVED_OFF = 0x10
+MAILBOX_RESP_SEQ_OFF = 0x14
+MAILBOX_REQ_SEQ_OFF = 0x18
 
 # HEAP_VADDR (0x08000000..0x10000000): writable on BOTH O3DS and N3DS in upstream Azahar!
 AI_PARTY_ADDR = 0x08100000
@@ -103,6 +121,8 @@ class MockAzaharServer:
         ]
         rng.shuffle(decoys)
         self._process_entries: list[tuple[int, int, bytes]] = decoys
+        # Per-request nonces come from a CSPRNG (never the grading seed) so bridges cannot predict them.
+        self._seq_rng = random.SystemRandom()
 
         self._lock = threading.Lock()
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -130,6 +150,11 @@ class MockAzaharServer:
         self._illegal_writes_sample: deque[WriteRecord] = deque(maxlen=64)
         self._pub_snapshot: dict[str, Any] | None = None
         self._pub_latched: bool = False
+        # Request sequencing: live request nonce (0 = no request posted yet) and stale-answer accounting
+        self.req_seq: int = 0
+        self.stale_publications: int = 0
+        self._stale_since_post: list[dict[str, int]] = []
+        self._meta_reads_since_post: int = 0
 
         # Simulated guest memory regions
         cro = bytearray(BATTLE_CRO_SIZE)
@@ -183,13 +208,17 @@ class MockAzaharServer:
 
     def _read_mailbox_unlocked(self) -> dict[str, int]:
         reg = self._regions[0]
-        magic, req_ready, resp_ready, ai_ptr, served = struct.unpack_from("<5I", reg.buf, MAILBOX_OFF)
+        magic, req_ready, resp_ready, ai_ptr, served, resp_seq, req_seq = struct.unpack_from(
+            MAILBOX_FMT, reg.buf, MAILBOX_OFF
+        )
         return {
             "magic": magic,
             "req_ready": req_ready,
             "resp_ready": resp_ready,
             "battle_ai_ptr": ai_ptr,
             "decisions_served": served,
+            "resp_seq": resp_seq,
+            "req_seq": req_seq,
         }
 
     def _read_battle_ai_action_unlocked(self) -> dict[str, int]:
@@ -265,12 +294,30 @@ class MockAzaharServer:
             return self._read_mailbox_unlocked()
 
     def post_turn_request(self) -> int:
-        """Simulate the ARM hook firing in State 9; resets per-turn publication latch and returns write_seq."""
+        """Simulate the ARM hook firing in State 9 with a fresh `req_seq` nonce.
+
+        Resets the per-turn publication latch and stale-answer window, and returns the current write_seq
+        watermark. The new nonce is available as `self.req_seq`.
+        """
         with self._lock:
             self._pub_snapshot = None
             self._pub_latched = False
-            struct.pack_into("<III", self._regions[0].buf, MAILBOX_OFF + 4, 1, 0, BATTLE_AI_PTR)
+            self._stale_since_post = []
+            self._meta_reads_since_post = 0
+            nonce = 0
+            while nonce == 0 or nonce == self.req_seq:
+                nonce = self._seq_rng.getrandbits(32)
+            self.req_seq = nonce
+            buf = self._regions[0].buf
+            # Write the nonce first so it is visible no later than req_ready=1.
+            struct.pack_into("<I", buf, MAILBOX_OFF + MAILBOX_REQ_SEQ_OFF, nonce)
+            struct.pack_into("<III", buf, MAILBOX_OFF + 4, 1, 0, BATTLE_AI_PTR)
             return self._write_seq
+
+    def stale_since_post(self) -> list[dict[str, int]]:
+        """Publications (`resp_ready: 0 -> 1`) since the last request whose `resp_seq` did not match it."""
+        with self._lock:
+            return list(self._stale_since_post)
 
     def consume_pub_snapshot(self) -> dict[str, Any] | None:
         """Return the atomic snapshot captured at the exact write that set `resp_ready=1`, if ready."""
@@ -368,6 +415,8 @@ class MockAzaharServer:
                     self.unmapped_read_errors += 1
                     # Matches upstream MemorySystem::ReadBlock: zero-filled bytes for unmapped reads
                     return struct.pack("<4I", RPC_VERSION, req_id, req_type, size) + bytes(size)
+                if addr < BATTLE_STATE_META_ADDR + 16 and addr + size > BATTLE_STATE_META_ADDR:
+                    self._meta_reads_since_post += 1
                 off = addr - reg.base
                 data = bytes(reg.buf[off : off + size])
                 return struct.pack("<4I", RPC_VERSION, req_id, req_type, len(data)) + data
@@ -400,15 +449,25 @@ class MockAzaharServer:
                 off = addr - reg.base
                 reg.buf[off : off + size] = data
                 mb_now = self._read_mailbox_unlocked()
-                # Freeze FIRST atomic publication snapshot per turn (latch stays set until next post_turn_request!)
+                # Freeze FIRST atomic publication snapshot per turn (latch stays set until next post_turn_request!).
+                # Only a publication that echoes the live request's nonce counts; a late answer to an earlier
+                # request (stale resp_seq) is recorded and never latched as this turn's answer.
                 if not self._pub_latched and prev_resp == 0 and mb_now["resp_ready"] == 1:
-                    self._pub_latched = True
-                    self._pub_snapshot = {
-                        "mailbox": mb_now,
-                        "action": self._read_battle_ai_action_unlocked(),
-                        "hook_insn": self._read_hook_insn_unlocked(),
-                        "write_seq": self._write_seq,
-                    }
+                    if self.req_seq != 0 and mb_now["resp_seq"] == self.req_seq:
+                        self._pub_latched = True
+                        self._pub_snapshot = {
+                            "mailbox": mb_now,
+                            "req_seq": self.req_seq,
+                            "action": self._read_battle_ai_action_unlocked(),
+                            "hook_insn": self._read_hook_insn_unlocked(),
+                            "write_seq": self._write_seq,
+                            "meta_reads_since_post": self._meta_reads_since_post,
+                        }
+                    else:
+                        self.stale_publications += 1
+                        self._stale_since_post.append(
+                            {"resp_seq": mb_now["resp_seq"], "req_seq": self.req_seq, "write_seq": self._write_seq}
+                        )
                 return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
 
             return struct.pack("<4I", ver, req_id, req_type, 0)

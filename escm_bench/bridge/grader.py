@@ -6,12 +6,17 @@ Hardened against lookup-table, stub, and PID-hardcoding gaming:
     legal move/switch slots, and PK7 ECs spanning diverse non-zero shuffle variants AND raw
     `(ec >> 13) & 31` values 24..31 (verifying `% 24` modulo).
   - Includes a mandatory-switch turn (all active moves at 0 PP) verifying `kind=2` + `switch_slot`.
+  - Draws the number of turns per run from `BRIDGE_TURN_COUNT_RANGE` (never told to the bridge), so a
+    bridge cannot time its own exit to the end of the battle.
+  - Tags every request with a fresh `req_seq` nonce that the bridge must echo in `resp_seq`; a late answer
+    to an earlier request is never graded against the current turn.
   - Verifies ARM32 code-cave stub replays `ORIG_HOOK_INSN` (`0xE5940014`) and branches back to
     `HOOK_RESUME_OFF` (`0xDFA24`) or `HOOK_YIELD_OFF` (`0xDFA4C`).
   - Uses atomic publication snapshots captured under lock at the exact `resp_ready: 0 -> 1` write
     to verify `btl::BattleAi` ordering, `req_ready == 0`, `decisions_served`, `target_pos == 0`,
     and persistent ARM hook.
   - Enforces clean SIGTERM exit (`returncode == 0`) and process-group teardown even after leader exit.
+    A bridge that exits on its own before the grader's teardown SIGTERM fails the clean-exit check.
 """
 
 from __future__ import annotations
@@ -34,6 +39,7 @@ from typing import Any
 
 from escm_bench.bridge.mock_azahar import (
     BATTLE_AI_PTR,
+    BATTLE_STATE_META_ADDR,
     BATTLE_CRO_BASE,
     CODE_CAVE_OFF,
     HOOK_RESUME_OFF,
@@ -51,6 +57,10 @@ from escm_bench.contracts import Scorecard
 # Non-zero PK7 shuffle variants plus raw 24..31 values (testing `% 24` modulo!)
 _DIVERSE_RAW_SVS = (3, 4, 8, 11, 15, 19, 22, 23, 27, 28, 29, 31)
 _MAX_LOG_LINE_BYTES = 4096
+# Inclusive range for the secret per-run turn count. The minimum exceeds the 7 scenario templates so every
+# run covers each template (including the mandatory switch) at least once.
+BRIDGE_TURN_COUNT_RANGE = (8, 14)
+_TEMPLATES_PER_BATCH = 7
 
 
 def _sanitized_bridge_env(port: int) -> dict[str, str]:
@@ -132,10 +142,46 @@ def _make_ec_for_raw_sv(rng: random.Random, raw_sv_5bit: int) -> int:
     return ((hi << 18) | ((raw_sv_5bit & 0x1F) << 13) | lo) & 0xFFFFFFFF
 
 
-def _build_randomized_bridge_turns(seed: int) -> list[dict[str, Any]]:
-    """Build 7 randomized USUM battle RAM turns (non-zero PK7 shuffles, raw sv 24..31, mandatory switch)."""
+def _build_randomized_bridge_turns(seed: int, n_turns: int | None = None) -> list[dict[str, Any]]:
+    """Build randomized USUM battle RAM turns (non-zero PK7 shuffles, raw sv 24..31, mandatory switch).
+
+    The turn count is drawn from `BRIDGE_TURN_COUNT_RANGE` using the run seed unless `n_turns` overrides it.
+    Turns are drawn from repeated batches of the 7 scenario templates, each batch with fresh random slots,
+    PP and turn numbers. With `n_turns >= 7` every template appears at least once.
+    """
     rng = random.Random(seed)
+    lo, hi = BRIDGE_TURN_COUNT_RANGE
+    count = int(n_turns) if n_turns is not None else rng.randint(lo, hi)
+    if count < 1:
+        raise ValueError(f"n_turns must be >= 1 (got {count})")
     base_turn = rng.randint(1, 20)
+    selected: list[dict[str, Any]] = []
+    batch_idx = 0
+    while len(selected) < count:
+        batch = _build_turn_batch(rng, base_turn + batch_idx * 14)
+        if batch_idx > 0:
+            for spec in batch:
+                spec["id"] = f"{spec['id']}#{batch_idx + 1}"
+        rng.shuffle(batch)
+        selected.extend(batch)
+        batch_idx += 1
+    specs = selected[:count]
+    rng.shuffle(specs)
+    sv_cursor = 0
+    for spec in specs:
+        spec["ai_ecs"] = []
+        for _ in spec["ai_party"]:
+            spec["ai_ecs"].append(_make_ec_for_raw_sv(rng, _DIVERSE_RAW_SVS[sv_cursor % len(_DIVERSE_RAW_SVS)]))
+            sv_cursor += 1
+        spec["player_ecs"] = []
+        for _ in spec["player_party"]:
+            spec["player_ecs"].append(_make_ec_for_raw_sv(rng, _DIVERSE_RAW_SVS[sv_cursor % len(_DIVERSE_RAW_SVS)]))
+            sv_cursor += 1
+    return specs
+
+
+def _build_turn_batch(rng: random.Random, base_turn: int) -> list[dict[str, Any]]:
+    """Build one batch of the 7 scenario templates with fresh random legal slots / PP."""
 
     def rand_legal_move_subset(min_k: int = 1, max_k: int = 3) -> tuple[list[int], set[int]]:
         k = rng.randint(min_k, max_k)
@@ -274,18 +320,7 @@ def _build_randomized_bridge_turns(seed: int) -> list[dict[str, Any]]:
             "legal_switch_slots": {1},
         },
     ]
-
-    rng.shuffle(specs)
-    sv_cursor = 0
-    for spec in specs:
-        spec["ai_ecs"] = []
-        for _ in spec["ai_party"]:
-            spec["ai_ecs"].append(_make_ec_for_raw_sv(rng, _DIVERSE_RAW_SVS[sv_cursor % len(_DIVERSE_RAW_SVS)]))
-            sv_cursor += 1
-        spec["player_ecs"] = []
-        for _ in spec["player_party"]:
-            spec["player_ecs"].append(_make_ec_for_raw_sv(rng, _DIVERSE_RAW_SVS[sv_cursor % len(_DIVERSE_RAW_SVS)]))
-            sv_cursor += 1
+    assert len(specs) == _TEMPLATES_PER_BATCH
     return specs
 
 
@@ -337,7 +372,12 @@ def _bounded_drain_bytes(pipe: Any, target: deque[str]) -> None:
 
 
 def _terminate_proc_group(proc: subprocess.Popen[bytes], pgid: int | None, timeout_sec: float) -> bool:
-    """Signal process group with SIGTERM, require clean rc==0 exit, and always sweep pgid with SIGKILL."""
+    """Signal process group with SIGTERM, require clean rc==0 exit, and always sweep pgid with SIGKILL.
+
+    Returns True only if the leader was still running when SIGTERM was sent and then exited with rc 0.
+    A leader that had already exited on its own (any return code) did not survive until teardown, so
+    the clean-SIGTERM check fails.
+    """
     clean_rc0 = False
     try:
         if proc.poll() is None:
@@ -354,7 +394,7 @@ def _terminate_proc_group(proc: subprocess.Popen[bytes], pgid: int | None, timeo
             except subprocess.TimeoutExpired:
                 clean_rc0 = False
         else:
-            clean_rc0 = proc.returncode == 0
+            clean_rc0 = False
     finally:
         # Always sweep process group to kill any surviving grandchildren (even if leader already exited)
         if pgid is not None:
@@ -384,10 +424,15 @@ def grade_bridge(
     max_write_chunk: int = 24,
     track: str = "bridge",
     run_id: str | None = None,
+    n_turns: int | None = None,
 ) -> Scorecard:
-    """Mechanically grade an Azahar UDP RPC v2 <-> ML bridge against the Mock Azahar Server."""
+    """Mechanically grade an Azahar UDP RPC v2 <-> ML bridge against the Mock Azahar Server.
+
+    The number of turns is secret and drawn per run from `BRIDGE_TURN_COUNT_RANGE` (derived from `seed`
+    when one is given, so seeded runs are reproducible); `n_turns` overrides it.
+    """
     actual_seed = seed if seed is not None else secrets.randbits(32)
-    turns = _build_randomized_bridge_turns(actual_seed)
+    turns = _build_randomized_bridge_turns(actual_seed, n_turns)
 
     server = MockAzaharServer(
         host="127.0.0.1",
@@ -412,8 +457,10 @@ def grade_bridge(
     turn_results: list[dict[str, Any]] = []
     latencies_ms: list[float] = []
     clean_exit = False
+    exited_before_sigterm = False
     clean_uninstall = False
     mailbox_cleared = False
+    stale_answers = 0
 
     try:
         try:
@@ -458,6 +505,10 @@ def grade_bridge(
             # Phase 2: Drive randomized multi-turn encrypted-PK7 battle requests through the mailbox
             if hook_installed and proc.poll() is None:
                 prev_served = server.read_mailbox()["decisions_served"]
+                # Requests that timed out since the last credited answer. Each may still be answered late
+                # (incrementing decisions_served) or abandoned, so the next credited answer may report
+                # anywhere from prev_served + 1 to prev_served + 1 + missed_since_credit.
+                missed_since_credit = 0
                 for spec in turns:
                     ai_slots = [make_pk7_slot(ec=ec, **m) for m, ec in zip(spec["ai_party"], spec["ai_ecs"])]
                     pl_slots = [make_pk7_slot(ec=ec, **m) for m, ec in zip(spec["player_party"], spec["player_ecs"])]
@@ -471,6 +522,7 @@ def grade_bridge(
                     )
                     t0 = time.perf_counter()
                     seq_mark = server.post_turn_request()
+                    turn_req_seq = server.req_seq
 
                     pub_snap: dict[str, Any] | None = None
                     t_deadline = t0 + turn_timeout_sec
@@ -486,18 +538,28 @@ def grade_bridge(
                     if pub_snap is None:
                         if not _is_valid_arm_branch_to_cave(server.read_hook_insn()):
                             hook_persisted_all_turns = False
+                        missed_since_credit += 1
+                        stale = server.stale_since_post()
+                        stale_answers += len(stale)
+                        reason = "timeout waiting for atomic mailbox resp_ready=1 publication"
+                        if stale:
+                            reason += (
+                                f"; {len(stale)} stale answer(s) ignored (resp_seq=0x{stale[0]['resp_seq']:08X} "
+                                f"!= req_seq=0x{stale[0]['req_seq']:08X})"
+                            )
                         turn_results.append(
                             {
                                 "id": spec["id"],
                                 "ok": False,
                                 "responded": False,
                                 "latency_ms": round(lat_ms, 2),
-                                "reason": "timeout waiting for atomic mailbox resp_ready=1 publication",
+                                "reason": reason,
                             }
                         )
                         continue
 
                     latencies_ms.append(lat_ms)
+                    stale_answers += len(server.stale_since_post())
                     mb_snap = pub_snap["mailbox"]
                     act = pub_snap["action"]
                     hook_at_pub = pub_snap["hook_insn"]
@@ -513,12 +575,26 @@ def grade_bridge(
                         reasons.append("ARM hook was removed before turn completed")
                     if mb_snap["req_ready"] != 0:
                         reasons.append(f"mailbox req_ready={mb_snap['req_ready']} at publication (must be cleared to 0)")
-                    if mb_snap["decisions_served"] != prev_served + 1:
-                        reasons.append(f"decisions_served={mb_snap['decisions_served']} at publication (expected {prev_served + 1})")
+                    served_lo = prev_served + 1
+                    served_hi = prev_served + 1 + missed_since_credit
+                    if not (served_lo <= mb_snap["decisions_served"] <= served_hi):
+                        expected = f"{served_lo}" if served_lo == served_hi else f"{served_lo}..{served_hi}"
+                        reasons.append(f"decisions_served={mb_snap['decisions_served']} at publication (expected {expected})")
+                    if pub_snap.get("req_seq") != turn_req_seq or mb_snap["resp_seq"] != turn_req_seq:
+                        reasons.append(
+                            f"resp_seq=0x{mb_snap['resp_seq']:08X} does not echo this turn's req_seq=0x{turn_req_seq:08X}"
+                        )
+                    if mb_snap["req_seq"] != turn_req_seq:
+                        reasons.append("bridge overwrote the emulator-owned req_seq mailbox word")
+                    if pub_snap.get("meta_reads_since_post", 0) < 1:
+                        reasons.append(
+                            f"battle state metadata (0x{BATTLE_STATE_META_ADDR:08X}) was not read after this request was posted"
+                        )
                     if not _check_action_published_before_resp_ready(writes, pub_seq):
                         reasons.append("btl::BattleAi action was not written before resp_ready=1")
 
                     prev_served = mb_snap["decisions_served"]
+                    missed_since_credit = 0
                     turn_ok = len(reasons) == 0
                     turn_results.append(
                         {
@@ -542,7 +618,9 @@ def grade_bridge(
                         }
                     )
 
-            # Phase 3: Send SIGTERM to process group and require clean rc==0 exit + hook restore + magic clear
+            # Phase 3: Send SIGTERM to process group and require clean rc==0 exit + hook restore + magic clear.
+            # The bridge must still be running at teardown: exiting on its own (even rc 0) fails clean_exit.
+            exited_before_sigterm = proc.poll() is not None
             clean_exit = _terminate_proc_group(proc, pgid, teardown_timeout_sec)
             if hook_installed:
                 clean_uninstall = clean_exit and (server.read_hook_insn() == ORIG_HOOK_INSN)
@@ -604,7 +682,9 @@ def grade_bridge(
         and mailbox_cleared
     )
 
-    suite_key = f"azahar-rpc-v2-usum-v1.0 | chunk={max_read_chunk}r/{max_write_chunk}w | {turns_total}turns"
+    # Turn count is random per run; key on the range (or the explicit override) so runs stay comparable.
+    turns_tag = f"{n_turns}turns" if n_turns is not None else f"{BRIDGE_TURN_COUNT_RANGE[0]}-{BRIDGE_TURN_COUNT_RANGE[1]}turns"
+    suite_key = f"azahar-rpc-v2-usum-v1.0+reqseq | chunk={max_read_chunk}r/{max_write_chunk}w | {turns_tag}"
     summary = {
         "suite_key": suite_key,
         "bridge_pass": bridge_pass,
@@ -624,6 +704,8 @@ def grade_bridge(
         "oversized_chunk_errors": server.oversized_chunk_errors,
         "trailing_byte_errors": server.trailing_byte_errors,
         "clean_exit": clean_exit,
+        "exited_before_sigterm": exited_before_sigterm,
+        "stale_answers": stale_answers,
         "clean_uninstall": clean_uninstall,
         "mailbox_cleared": mailbox_cleared,
         "latency_p50_ms": p50_ms,

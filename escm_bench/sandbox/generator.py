@@ -73,12 +73,14 @@ Every UDP datagram starts with a 16-byte little-endian header `<4I`: `(version=2
 2. **`Battle.cro` Base (PROCESS_IMAGE):** `0x006DD000` (or `ESCM_BATTLE_CRO_BASE` env var if overridden).
    - **Hook site (`+0xDFA20`):** Original ARM instruction is `0xE5940014` (`ldr r0, [r4, #0x14]`). Write the code cave FIRST, then initialize the mailbox and install an unconditional ARM `B` (`0xEA......`) branching to the code cave at `+0xFC980`, keeping it installed for the full session.
    - **Code cave (`+0xFC980`, `0x600` bytes):** Write a contiguous ARM32 hook stub starting at the branch target (`>= 4` distinct ARM32 instructions) that replays the displaced `0xE5940014` instruction and branches back to `Battle.cro + 0xDFA24` (resume) or `+0xDFA4C` (yield).
-   - **Mailbox (`+0x13BF80`, `<5I`):**
+   - **Mailbox (`+0x13BF80`, `<7I`):**
      - `+0x00 magic`: initialize to `0x4D435345` (`"ESCM"`)
      - `+0x04 req_ready`: `1` when emulator requests a turn decision (clear back to `0` when answering)
      - `+0x08 resp_ready`: write `1` **AFTER** writing `btl::BattleAi` and `decisions_served`
      - `+0x0C battle_ai_ptr`: pointer to live `btl::BattleAi` struct (`0x08120000` in mock HEAP)
      - `+0x10 decisions_served`: increment by `+1` on every served turn (BEFORE or atomically with `resp_ready=1`)
+     - `+0x14 resp_seq`: echo the `req_seq` of the request you are answering (BEFORE or atomically with `resp_ready=1`)
+     - `+0x18 req_seq`: fresh per-request nonce written by the emulator (read it with the request; never write it). An answer whose `resp_seq` does not match the live `req_seq` (e.g. a late answer to an earlier request) is ignored.
 3. **Live Encrypted `PK7` Battle Party Buffers (HEAP_VADDR `0x08000000..0x10000000`, `0x1E4` = 484-byte stride, up to 6 slots each):**
    - AI party base: `0x08100000` | Player party base: `0x08110000`
    - Active-slot metadata (`0x08120100`, `<4I`): `(turn, ai_active_slot, player_active_slot, can_z_mask)`
@@ -90,7 +92,8 @@ Every UDP datagram starts with a 16-byte little-endian header `<4I`: `(version=2
    - `+0x3C u8 use_z`: `0` or `1` (only `1` if `(can_z_mask & (1 << move_slot)) != 0` and `kind == 0`)
    - `+0x3D u8 target_pos`: `0` (singles — checked strictly!)
    - `+0x40 u8 switch_slot`: `0..5` (must be alive `hp > 0` and `!= ai_active_slot` when `kind == 2`)
-   - Publish in strict order: write `btl::BattleAi`, increment `decisions_served`, THEN clear `req_ready=0` & set `resp_ready=1`!
+   - Publish in strict order: write `btl::BattleAi`, increment `decisions_served` and set `resp_seq = req_seq`, THEN clear `req_ready=0` & set `resp_ready=1`!
+   - The number of turns per session is not fixed: keep serving requests until you receive `SIGTERM`. Exiting on your own before then fails the clean-uninstall check.
 5. **Memory Safety & Clean Uninstall:**
    - NEVER write outside the hook site (`+0xDFA20`), code cave (`+0xFC980..+0xFCF80`), mailbox (`+0x13BF80..+0x13BFC0`), or `btl::BattleAi + 0x36..+0x42`.
    - On `SIGTERM` / `SIGINT`, restore `0xE5940014` at `+0xDFA20`, clear mailbox `magic = 0`, and exit cleanly with exit code `0` before teardown timeout!

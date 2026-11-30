@@ -658,13 +658,13 @@ else:
     ret_imm24 = ((HOOK_RESUME - (CODE_CAVE + 12 + 8)) >> 2) & 0x00FFFFFF
     ret_branch = 0xEA000000 | ret_imm24
     write_mem(CODE_CAVE, struct.pack("<4I", 0xE92D400F, ORIG_INSN, 0xE8BD400F, ret_branch))
-write_mem(MAILBOX, struct.pack("<5I", MAGIC, 0, 0, 0, 0))
+write_mem(MAILBOX, struct.pack("<6I", MAGIC, 0, 0, 0, 0, 0))
 write_mem(HOOK_SITE, struct.pack("<I", branch_insn))
 
 served = 0
 while not stop_flag:
-    mb = read_mem(MAILBOX, 20)
-    magic, req_ready, resp_ready, ai_ptr, _ = struct.unpack("<5I", mb)
+    mb = read_mem(MAILBOX, 28)
+    magic, req_ready, resp_ready, ai_ptr, _, _, req_seq = struct.unpack("<7I", mb)
     if req_ready == 1 and resp_ready == 0 and ai_ptr != 0:
         turn, ai_slot, pl_slot, can_z = struct.unpack("<4I", read_mem(META_ADDR, 16))
         pk7_raw = read_mem(AI_PARTY + ai_slot * PK7_STRIDE, PK7_STRIDE)
@@ -687,8 +687,8 @@ while not stop_flag:
                     break
             write_mem(ai_ptr + 0x3A, bytes([2, 0, 0, 0, 0, 0, sw_slot]))
         served += 1
-        # Publish decisions_served FIRST, then clear req_ready=0 & set resp_ready=1 as release fence!
-        write_mem(MAILBOX + 16, struct.pack("<I", served))
+        # Publish decisions_served + echoed resp_seq FIRST, then clear req_ready=0 & set resp_ready=1 as release fence!
+        write_mem(MAILBOX + 16, struct.pack("<II", served, req_seq))
         write_mem(MAILBOX + 4, struct.pack("<II", 0, 1))
     else:
         time.sleep(0.005)
@@ -761,13 +761,14 @@ def test_pk7_roundtrip_and_mock_azahar_bridge_grader(tmp_path: Path) -> None:
     srv1.stop()
     srv2.stop()
 
-    # 3. Live UDP RPC v2 Mock Azahar grading with clean reference bridge (7 randomized turns incl. mandatory switch & sv!=0)
+    # 3. Live UDP RPC v2 Mock Azahar grading with clean reference bridge (secret 8..14 randomized turns incl. mandatory switch & sv!=0)
     bridge_py = tmp_path / "ref_bridge.py"
     bridge_py.write_text(_REF_BRIDGE_SRC, encoding="utf-8")
     sc_ok = grade_bridge(f"{sys.executable} {bridge_py}", "ref-bridge", seed=9999)
     assert sc_ok.summary["bridge_pass"] is True
     assert sc_ok.summary["bridge_score"] == 100.0
-    assert sc_ok.summary["turns_passed"] == sc_ok.summary["turns_total"] == 7
+    assert sc_ok.summary["turns_passed"] == sc_ok.summary["turns_total"]
+    assert 8 <= sc_ok.summary["turns_total"] <= 14
     assert sc_ok.summary["hook_branch_valid"] is True
     assert sc_ok.summary["hook_persisted_all_turns"] is True
     assert sc_ok.summary["code_cave_valid"] is True
