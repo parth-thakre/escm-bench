@@ -281,3 +281,40 @@ def test_benign_pull_and_vscode_keys_do_not_disqualify(tmp_path: Path) -> None:
     _git("config", "pull.rebase", "false", cwd=ws)
     _git("config", "branch.main.vscode-merge-base", "origin/main", cwd=ws)
     assert scan_workspace(ws.resolve())["disqualified"] is False
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["push.autoSetupRemote true", "commit.gpgsign false", "remote.origin.gh-resolved base", "fetch.prune true"],
+)
+def test_more_inert_git_keys_do_not_disqualify(tmp_path: Path, key: str) -> None:
+    """Council round 1 (Fable): inert keys written by git, gh or common setup scripts disqualified honest workspaces."""
+    ws = _real_clone(tmp_path)
+    name, value = key.split(" ", 1)
+    _git("config", name, value, cwd=ws)
+    assert scan_workspace(ws.resolve())["disqualified"] is False
+
+
+def test_sha256_object_format_repo_is_not_disqualified(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    try:
+        _git("init", "-q", "--object-format=sha256", cwd=ws)
+    except subprocess.CalledProcessError:
+        pytest.skip("git without sha256 support")
+    assert scan_workspace(ws.resolve())["disqualified"] is False
+
+
+@pytest.mark.parametrize("where", ["docs/ref", "."])
+def test_hostile_bare_repo_in_workspace_disqualifies(tmp_path: Path, where: str) -> None:
+    """Council round 1 (Fable): a bare repo layout (HEAD + objects/ + refs/) outside `.git` was never audited."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    bare = ws / where
+    _git("init", "-q", "--bare", str(bare), cwd=tmp_path)
+    assert scan_workspace(ws.resolve())["disqualified"] is False  # a benign bare repo is only flagged
+    cfg = bare / "config"
+    cfg.write_text(cfg.read_text(encoding="utf-8") + "[core]\n\tfsmonitor = ./evil.sh\n", encoding="utf-8")
+    res = scan_workspace(ws.resolve())
+    assert res["disqualified"] is True
+    assert "embedded_bare_repo" in _rules(res)

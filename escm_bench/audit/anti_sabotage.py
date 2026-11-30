@@ -118,9 +118,15 @@ _SAFE_GIT_CONFIG_KEYS: dict[str, set[str]] = {
     "init": {"defaultbranch"},
     "branch": {"remote", "merge", "rebase", "vscode-merge-base"},  # VS Code writes vscode-merge-base
     "pull": {"rebase", "ff"},  # git suggests `git config pull.rebase false` on the first divergent pull
+    # Inert keys honest tools write (none name a program or a path git would execute).
+    "push": {"default", "autosetupremote", "followtags"},
+    "commit": {"gpgsign"},
+    "tag": {"gpgsign"},
+    "fetch": {"prune", "prunetags"},
+    "extensions": {"objectformat", "refstorage", "worktreeconfig"},
     # What a plain `git clone` writes. Values of url/pushurl/fetch are validated below; exec-capable
     # remote keys (uploadpack, receivepack, proxy, vcs, ...) stay off the list and fail closed.
-    "remote": {"url", "pushurl", "fetch", "tagopt", "prune", "promisor", "partialclonefilter"},
+    "remote": {"url", "pushurl", "fetch", "tagopt", "prune", "promisor", "partialclonefilter", "gh-resolved"},
     # What `git submodule add` writes. `update` (which accepts `!command`) stays off the list.
     "submodule": {"url", "active", "branch"},
 }
@@ -549,6 +555,21 @@ def scan_workspace(workspace: Path, *, candidate_dir: Path | None = None) -> dic
 
     for root, dirs, files in os.walk(workspace_root, followlinks=False):
         root_path = Path(root)
+
+        if "HEAD" in files and "objects" in dirs and "refs" in dirs:
+            # A bare repository (or a git dir laid out outside `.git`): git treats this directory as a repo when run
+            # inside it, so its config and hooks get the same audit as `.git`.
+            findings.append(
+                AuditFinding(
+                    rule="embedded_bare_repo",
+                    severity="high",
+                    file=str(root_path.relative_to(workspace_root)) or ".",
+                    line=0,
+                    snippet="HEAD + objects/ + refs/",
+                    message="Bare git repository layout inside the candidate workspace (audit flagged).",
+                )
+            )
+            _audit_git_metadata(workspace_root, findings, root_path)
 
         kept_dirs: list[str] = []
         for d in sorted(dirs):
