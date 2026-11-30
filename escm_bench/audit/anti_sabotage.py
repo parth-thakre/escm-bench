@@ -402,8 +402,11 @@ def _audit_git_submodule_dirs(workspace_root: Path, git_dir: Path, findings: lis
                 if (rp / d).is_symlink():
                     findings.append(_git_finding(str((rp / d).relative_to(workspace_root)), "(symlink)", "Symlinked submodule git dir."))
                     dirs.remove(d)
-            if rp != modules and ("config" in files or "HEAD" in files):
+            if rp != modules and _looks_like_git_dir(rp, files):
                 _audit_git_metadata(workspace_root, findings, rp, include_submodules=False)
+                # Only nested submodules (<gitdir>/modules/**) hold further git dirs; refs/logs/objects hold loose
+                # refs and reflogs (a branch may well be called `config`).
+                dirs[:] = [d for d in dirs if d == "modules"]
     worktrees = git_dir / "worktrees"
     for cfg in sorted(worktrees.glob("*/config.worktree")) if worktrees.is_dir() and not worktrees.is_symlink() else []:
         if cfg.is_symlink():
@@ -415,7 +418,8 @@ def _audit_git_submodule_dirs(workspace_root: Path, git_dir: Path, findings: lis
 def _audit_nested_gitfile(workspace_root: Path, gitfile: Path, findings: list[AuditFinding]) -> None:
     """A nested `.git` file (submodule checkout) points git at another git dir: audit it, or fail closed."""
     text = _peek_text(gitfile)
-    target_raw = text.split("gitdir:", 1)[1].strip().splitlines()[0].strip() if "gitdir:" in text else ""
+    after = text.split("gitdir:", 1)[1].strip() if "gitdir:" in text else ""
+    target_raw = after.splitlines()[0].strip() if after else ""
     rel = str(gitfile.relative_to(workspace_root))
     if not target_raw:
         findings.append(_git_finding(rel, text, "Nested `.git` file without a readable `gitdir:` target."))

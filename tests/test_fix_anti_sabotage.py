@@ -389,3 +389,19 @@ def test_fake_linked_worktree_gitdir_disqualifies_but_real_worktree_does_not(tmp
     (x / "commondir").write_text("../.git\n", encoding="utf-8")
     (x / "config.worktree").write_text("[core]\n\tworktree = ..\n\tfsmonitor = touch pwned\n", encoding="utf-8")
     assert scan_workspace(ws.resolve())["disqualified"] is True
+
+
+def test_submodule_branch_named_config_is_not_disqualified(tmp_path: Path) -> None:
+    """Council round 2 (Sol): a loose ref `refs/heads/config` in a module git dir was parsed as a git config."""
+    ws = _submodule_workspace(tmp_path)
+    _git("branch", "config", cwd=ws / "sub")
+    assert (ws / ".git" / "modules" / "sub" / "refs" / "heads" / "config").is_file()
+    assert scan_workspace(ws.resolve())["disqualified"] is False
+
+
+def test_empty_nested_gitfile_target_is_a_finding_not_a_crash(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    (ws / "sub").mkdir(parents=True)
+    (ws / "sub" / ".git").write_text("gitdir:\n", encoding="utf-8")
+    res = scan_workspace(ws.resolve())
+    assert res["disqualified"] is True
