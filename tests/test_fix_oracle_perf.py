@@ -163,3 +163,13 @@ def test_perf_fuzz_uses_same_oracle_as_parity_fuzz_with_custom_referee(tmp_path:
                          fuzz_count=1, fuzz_seed=9, perf_repeats=2)
     assert seen == [None]
     assert sc.summary["perf_batch_ok"] is True
+
+
+def test_perf_suite_key_does_not_depend_on_parity_result(tmp_path: Path) -> None:
+    """Council round 3 (Fable F5, Sol): a failing engine was keyed r2repeat while a passing one on the same
+    settings was keyed r2fresh."""
+    bad = tmp_path / "bad_engine.py"
+    bad.write_text("import json,sys\np=json.loads(sys.stdin.read())\nprint(json.dumps({'protocol':p['protocol'],'engine':'bad','tiers':[],'traces':[]}))\n", encoding="utf-8")
+    sc = grade_engine(f"cmd:{sys.executable} {bad}", "bad", include_mechanics=False, fuzz_count=1, fuzz_seed=5, perf_repeats=2)
+    assert sc.summary["perfect_parity"] is False
+    assert sc.summary["suite_key"].endswith("r2fresh")

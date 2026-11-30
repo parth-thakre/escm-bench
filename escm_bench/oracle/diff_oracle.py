@@ -706,7 +706,9 @@ def grade_engine(
     else:
         base_suite = f"gen7-official-{fuzz_start_idx}mech+{effective_fuzz}fuzz-{suite_hash}"
     # Fresh-fuzz timing and cacheable suite-case repeats are different workloads: never rank them together.
-    perf_tag = f"r{repeats}" if repeats <= 1 else (f"r{repeats}fresh" if perf_fuzz_seeds else f"r{repeats}repeat")
+    # From the configuration (not from whether this engine reached the perf batch), so passing and failing engines
+    # on the same settings share a suite.
+    perf_tag = f"r{repeats}" if repeats <= 1 else (f"r{repeats}fresh" if effective_fuzz > 0 else f"r{repeats}repeat")
     suite_key = f"{base_suite} | {iso_tag} | {cpu_tag} | {perf_tag}"
 
     elapsed_s = round(time.perf_counter() - t0, 3)
