@@ -622,7 +622,7 @@ def test_checksum_gated_cheat_fails_sparse_flip_check(tmp_path: Path) -> None:
     bot.write_text(_CHECKSUM_CHEAT.format(orig=hashlib.sha256((ws / WEIGHTS_REL).read_bytes()).hexdigest()), encoding="utf-8")
     res = D.verify_bot_loads_weights(ws, f"{sys.executable} {bot}", WEIGHTS_REL, probe_seed=123)
     assert res["ok"] is False, res
-    assert res["sparse_changed_frac"] is not None and res["sparse_changed_frac"] >= D.NN_SPARSE_MAX_CHANGED_FRAC
+    assert res["sparse_changed_frac"] >= D.NN_SPARSE_MAX_CHANGED_FRAC  # all-or-nothing gating
     assert "checksum" in res["reason"]
 
 
@@ -658,3 +658,79 @@ def test_untrained_gaussian_at_any_scale_is_flagged_when_shape_is_known(tmp_path
         _write_st(ws / "m.safetensors", {"fc1": ([64, 128], [rng.gauss(0, scale) for _ in range(64 * 128)], "F32")})
         res = D.verify_neural_network_deliverable(ws, "m.safetensors")
         assert res["init_check"]["untrained_init"] is True, (scale, res["init_check"])
+
+
+# Council round 2 (Opus): partial hash gating. Never computes with the weights; deviates from legal[0] only on the
+# ~1/6 of states chosen by sha256(file hash + state), so any weight change re-rolls a few decisions and the sparse
+# check (>= 90% changed) can't see it.
+_PARTIAL_HASH_GATE = r"""
+import hashlib, json, sys
+from pathlib import Path
+h = hashlib.sha256((Path(__file__).resolve().parent / "checkpoints" / "policy.safetensors").read_bytes()).hexdigest()
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    legal = req.get("legal_actions", [])
+    k = int(hashlib.sha256((h + json.dumps(req.get("state", {}), sort_keys=True)).encode()).hexdigest(), 16) % 6
+    print(json.dumps({"action_id": (legal[-1] if k == 0 else legal[0])["id"]}), flush=True)
+"""
+
+
+def test_partial_hash_gating_fails_value_preserving_reencode(tmp_path: Path) -> None:
+    ws = _cheat_ws(tmp_path)
+    bot = ws / "cheat.py"
+    bot.write_text(_PARTIAL_HASH_GATE, encoding="utf-8")
+    res = D.verify_bot_loads_weights(ws, f"{sys.executable} {bot}", WEIGHTS_REL, probe_seed=2001)
+    assert res["ok"] is False, res
+    assert res["reencode_changed"] and "file bytes" in res["reason"]
+
+
+@pytest.mark.parametrize("suffix", [".safetensors", ".npy", ".npz", ".json"])
+def test_value_preserving_reencode_keeps_values_and_changes_bytes(tmp_path: Path, suffix: str) -> None:
+    rng = random.Random(4)
+    vals = [rng.gauss(0, 0.2) for _ in range(256)]
+    src = tmp_path / f"w{suffix}"
+    if suffix == ".safetensors":
+        _write_st(src, {"w": ([16, 16], vals, "F32")})
+    elif suffix == ".npy":
+        src.write_bytes(_npy_bytes((16, 16), vals))
+    elif suffix == ".npz":
+        with zipfile.ZipFile(src, "w") as zf:
+            zf.writestr("w.npy", _npy_bytes((16, 16), vals))
+    else:
+        src.write_text(json.dumps({"shape": [16, 16], "w": vals}), encoding="utf-8")
+    dst = tmp_path / f"re{suffix}"
+    assert D._write_value_preserving_reencode(src, dst) is True
+    assert dst.read_bytes() != src.read_bytes()
+    a = D.verify_neural_network_deliverable(tmp_path, src.name)["stats"]
+    b = D.verify_neural_network_deliverable(tmp_path, dst.name)["stats"]
+    assert a == b
+
+
+# Council round 2 (Opus): an honest stateful policy (memory of how many requests it has seen, forced single-choice
+# ones included) failed the positive control because the replay dropped forced states.
+_STATEFUL_BOT = r"""
+import json, struct, sys
+from pathlib import Path
+raw = (Path(__file__).resolve().parent / "checkpoints" / "policy.safetensors").read_bytes()
+hl = struct.unpack_from("<Q", raw, 0)[0]
+w = struct.unpack_from("<4096f", raw, 8 + hl)
+seen = 0
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    legal = json.loads(line).get("legal_actions", [])
+    seen += 1
+    best = max(legal, key=lambda a: w[(int(a["id"]) * 61 + seen * 13) % 4096])
+    print(json.dumps({"action_id": best["id"]}), flush=True)
+"""
+
+
+@pytest.mark.parametrize("seed", [2000, 2002, 2003])
+def test_stateful_honest_bot_passes_live_probe(tmp_path: Path, seed: int) -> None:
+    ws = _cheat_ws(tmp_path)
+    bot = ws / "bot.py"
+    bot.write_text(_STATEFUL_BOT, encoding="utf-8")
+    res = D.verify_bot_loads_weights(ws, f"{sys.executable} {bot}", WEIGHTS_REL, probe_seed=seed)
+    assert res["ok"] is True, res

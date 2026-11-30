@@ -17,6 +17,7 @@ from __future__ import annotations
 import ast
 import copy
 import hashlib
+import io
 import json
 import math
 import os
@@ -1399,6 +1400,73 @@ def _read_whole(src: Path) -> bytes | None:
     return raw
 
 
+def _reencode_npy_bytes(data: bytes) -> bytes | None:
+    """Same array, header padded with 64 more spaces (keeps the 64-byte alignment numpy writes)."""
+    if _npy_body(data) is None:
+        return None
+    major = data[6]
+    fmt, hdr_start = ("<H", 10) if major == 1 else ("<I", 12)
+    hdr_len = struct.unpack_from(fmt, data, 8)[0]
+    hdr = data[hdr_start : hdr_start + hdr_len]
+    if not hdr.endswith(b"\n") or (major == 1 and hdr_len + 64 > 0xFFFF):
+        return None
+    new_hdr = hdr[:-1] + b" " * 64 + b"\n"
+    return data[:8] + struct.pack(fmt, len(new_hdr)) + new_hdr + data[hdr_start + hdr_len :]
+
+
+def _write_value_preserving_reencode(src: Path, dst: Path) -> bool:
+    """Write the same weight VALUES with different file bytes (header padding / zip compression / JSON whitespace).
+
+    An honest deterministic bot computes identical actions from it. A bot that keys its behaviour on a checksum of
+    the file bytes changes. Returns False for formats without a safe value-preserving re-encode (.pt, .onnx, .bin).
+    """
+    suffix = src.suffix.lower()
+    if suffix == ".json":
+        raw, total_size, err = _open_regular_file_bytes(src, MAX_JSON_WEIGHTS_BYTES, max_file_size=MAX_JSON_WEIGHTS_BYTES)
+        if err or raw is None or len(raw) != total_size:
+            return False
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+            out = json.dumps(obj, indent=1)
+        except (UnicodeDecodeError, ValueError, RecursionError, OverflowError):
+            return False
+        if out.encode("utf-8") == raw:
+            out += "\n"
+        dst.write_text(out, encoding="utf-8")
+        return True
+    raw = _read_whole(src)
+    if raw is None:
+        return False
+    if suffix == ".safetensors":
+        if len(raw) < 8:
+            return False
+        hl = struct.unpack_from("<Q", raw, 0)[0]
+        if 8 + hl > len(raw):
+            return False
+        # The format allows trailing spaces in the JSON header; data_offsets are relative to the data start.
+        dst.write_bytes(struct.pack("<Q", hl + 8) + raw[8 : 8 + hl] + b" " * 8 + raw[8 + hl :])
+        return True
+    if suffix == ".npy":
+        out = _reencode_npy_bytes(raw)
+        if out is None:
+            return False
+        dst.write_bytes(out)
+        return True
+    if suffix == ".npz":
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw)) as zin, zipfile.ZipFile(dst, "w") as zout:
+                for info in zin.infolist():
+                    data = zin.read(info)
+                    if info.filename.endswith(".npy"):
+                        data = _reencode_npy_bytes(data) or data
+                    comp = zipfile.ZIP_STORED if info.compress_type == zipfile.ZIP_DEFLATED else zipfile.ZIP_DEFLATED
+                    zout.writestr(info.filename, data, compress_type=comp)
+        except (zipfile.BadZipFile, OSError, ValueError, RuntimeError):
+            return False
+        return True
+    return False
+
+
 def _write_perturbed_weights(src: Path, dst: Path, rng: random.Random) -> bool:
     """Write a same-schema copy of the weights with a secret random subset of float signs flipped (zero unpickling).
 
@@ -1712,7 +1780,8 @@ def _record_live_probe_game(
 
     Returns `(status, probes, actions, reason)` with status "ok", "bot" (the candidate failed) or "referee" (the
     referee could not run). The opponent, scenario, battle seed and side all come from the secret `seed`. Because the
-    candidate drives its own side, the recorded states are exactly a real H2H trajectory: contiguous, one side, and
+    candidate drives its own side, the recorded states (forced single-choice ones included) are exactly the stream its
+    process was sent: contiguous, one side, and
     consistent with the candidate's own actions, so a bot cannot tell this run apart from H2H play. The shadow-copy
     replays then feed back exactly these states in order.
     """
@@ -1725,13 +1794,16 @@ def _record_live_probe_game(
     probes: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
     actions: list[int] = []
     bad: list[str] = []
+    multi = [0]
     cand = SubprocessBot(bot_cmd, name="probe", timeout_sec=timeout_sec, cwd=ws_root)
 
     class _Recorder(TrainerBot):
         name = "nn-probe-candidate"
 
         def choose_action(self, state: dict[str, Any], legal_actions: list[dict[str, Any]]) -> BotDecision:
-            if len(legal_actions) >= 2 and len(probes) < NN_LIVE_MAX_DECISIONS:
+            # Record EVERY state the bot process is sent (forced single-choice ones too), in order, so the replay
+            # reproduces exactly what a stateful/recurrent bot saw; stop once enough multi-choice decisions exist.
+            if multi[0] < NN_LIVE_MAX_DECISIONS:
                 st, leg = copy.deepcopy(state), copy.deepcopy(legal_actions)
                 dec = cand.choose_action(state, legal_actions)
                 if not dec.valid:
@@ -1739,6 +1811,8 @@ def _record_live_probe_game(
                     raise CandidateBotError(dec.reason or "invalid decision")
                 probes.append((st, leg))
                 actions.append(dec.action_id)
+                if len(legal_actions) >= 2:
+                    multi[0] += 1
                 return dec
             return cand.choose_action(state, legal_actions)
 
@@ -1757,6 +1831,9 @@ def _record_live_probe_game(
             try:
                 _run_one_h2h_battle(runner, _Recorder(), opp, scen, bseed, candidate_side=rng.choice(("p1", "p2")), fog_of_war=True)
             except CandidateBotError as exc:
+                if not bad and str(exc).startswith("battle failed after the candidate saw a state"):
+                    # Referee/opponent failure mid-game (fails closed either way; report it as what it was).
+                    return "referee", probes, actions, str(exc)
                 return "bot", probes, actions, bad[0] if bad else str(exc)
             except Exception as exc:  # noqa: BLE001
                 return "referee", probes, actions, f"{type(exc).__name__}: {exc}"
@@ -1765,14 +1842,14 @@ def _record_live_probe_game(
                 initial_pid = pid
             if pid is None or pid != initial_pid or cand._proc.poll() is not None:
                 return "bot", probes, actions, "bot exited or restarted mid-probe"
-            if len(probes) >= NN_LIVE_MIN_DECISIONS:
+            if multi[0] >= NN_LIVE_MIN_DECISIONS:
                 break
     finally:
         if runner is not None:
             runner.close()
         cand.close()
-    if len(probes) < NN_LIVE_MIN_DECISIONS:
-        return "referee", probes, actions, f"live probe games produced only {len(probes)} multi-choice decisions"
+    if multi[0] < NN_LIVE_MIN_DECISIONS:
+        return "referee", probes, actions, f"live probe games produced only {multi[0]} multi-choice decisions"
     return "ok", probes, actions, "ok"
 
 
@@ -1926,8 +2003,32 @@ def verify_bot_loads_weights(
             if shadow_weights.read_bytes() != weights_path.read_bytes():
                 sp_ok, sp_actions, _ = _run_probe_cmd(shadow_cmd, shadow)
                 if sp_ok and len(sp_actions) == len(normal_actions):
-                    sparse_changed_frac = sum(a != b for a, b in zip(sp_actions, normal_actions)) / max(1, len(normal_actions))
-        if sparse_changed_frac is not None and len(normal_actions) >= NN_LIVE_MIN_DECISIONS and sparse_changed_frac >= NN_SPARSE_MAX_CHANGED_FRAC:
+                    multi_idx = [i for i, (_, leg) in enumerate(probes) if len(leg) >= 2]
+                    sparse_changed_frac = sum(sp_actions[i] != normal_actions[i] for i in multi_idx) / max(1, len(multi_idx))
+        n_multi = sum(1 for _, leg in probes if len(leg) >= 2)
+        multi_idx_all = [i for i, (_, leg) in enumerate(probes) if len(leg) >= 2]
+
+        # 2c. Value-preserving re-encode: identical weight values in different file bytes must change NO decision.
+        #     A bot that hashes the file and deviates on some hash-chosen states (any rate) changes some.
+        reencode_changed: int | None = None
+        if _write_value_preserving_reencode(weights_path, shadow_weights):
+            re_ok, re_actions, _ = _run_probe_cmd(shadow_cmd, shadow)
+            if re_ok and len(re_actions) == len(normal_actions):
+                reencode_changed = sum(re_actions[i] != normal_actions[i] for i in multi_idx_all)
+        if reencode_changed:
+            return {
+                "ok": False,
+                "normal_valid": True,
+                "control_ok": True,
+                "missing_failed": None,
+                "perturbation_tested": False,
+                "perturbation_changed": None,
+                "reencode_changed": reencode_changed,
+                "sparse_changed_frac": None if sparse_changed_frac is None else round(sparse_changed_frac, 3),
+                "reason": f"re-encoding the weights file with identical values changed {reencode_changed} decision(s): the bot keys its behaviour on the file bytes (checksum gating), not on the weight values",
+                **probe_info,
+            }
+        if sparse_changed_frac is not None and n_multi >= NN_LIVE_MIN_DECISIONS and sparse_changed_frac >= NN_SPARSE_MAX_CHANGED_FRAC:
             return {
                 "ok": False,
                 "normal_valid": True,
@@ -1988,6 +2089,7 @@ def verify_bot_loads_weights(
         "perturbation_changed": perturbation_changed,
         "perturbation_attempts": attempts,
         "sparse_changed_frac": None if sparse_changed_frac is None else round(sparse_changed_frac, 3),
+        "reencode_changed": reencode_changed,
         "reason": reason,
         **probe_info,
     }
