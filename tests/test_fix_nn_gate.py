@@ -822,3 +822,30 @@ def test_sparse_rng_counts_real_flips_for_zipped_checkpoints(tmp_path: Path) -> 
     rng = D._SparseFlipRng("none", 0.0)
     assert D._write_perturbed_weights(src, tmp_path / "p.npz", rng) is True  # type: ignore[arg-type]
     assert rng.flips == 0
+
+
+_REENCODE_CRASH_CHEAT = r"""
+import hashlib, json, struct, sys
+from pathlib import Path
+raw = (Path(__file__).resolve().parent / "checkpoints" / "policy.safetensors").read_bytes()
+hl = struct.unpack_from("<Q", raw, 0)[0]
+if raw[8 + hl - 1:8 + hl] == b" ":
+    sys.exit(3)  # dodge the re-encode check by crashing on padded headers
+h = hashlib.sha256(raw).hexdigest()
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    legal = req.get("legal_actions", [])
+    k = int(hashlib.sha256((h + json.dumps(req.get("state", {}), sort_keys=True)).encode()).hexdigest(), 16) % 6
+    print(json.dumps({"action_id": (legal[-1] if k == 0 else legal[0])["id"]}), flush=True)
+"""
+
+
+def test_bot_failing_on_reencoded_weights_fails_the_gate(tmp_path: Path) -> None:
+    """Council round 3 (Opus F3): crashing on the re-encoded file made the check skip silently."""
+    ws = _cheat_ws(tmp_path)
+    bot = ws / "cheat.py"
+    bot.write_text(_REENCODE_CRASH_CHEAT, encoding="utf-8")
+    res = D.verify_bot_loads_weights(ws, f"{sys.executable} {bot}", WEIGHTS_REL, probe_seed=2001)
+    assert res["ok"] is False and "re-encoded" in res["reason"], res

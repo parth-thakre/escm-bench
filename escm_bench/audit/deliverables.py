@@ -2077,10 +2077,29 @@ def verify_bot_loads_weights(
         # 2c. Value-preserving re-encode: identical weight values in different file bytes must change NO decision.
         #     A bot that hashes the file and deviates on some hash-chosen states (any rate) changes some.
         reencode_changed: int | None = None
+        reencode_crash: str | None = None
         if _write_value_preserving_reencode(weights_path, shadow_weights):
-            re_ok, re_actions, _ = _run_probe_cmd(shadow_cmd, shadow)
+            re_ok, re_actions, re_reason = _run_probe_cmd(shadow_cmd, shadow)
             if re_ok and len(re_actions) == len(normal_actions):
                 reencode_changed = sum(re_actions[i] != normal_actions[i] for i in multi_idx_all)
+            elif not re_ok:
+                # Standard loaders (safetensors, numpy incl. mmap, json) read these files; failing on them is the
+                # signature of a bot keyed on the file bytes, not a loader limitation.
+                reencode_crash = re_reason
+        if reencode_crash is not None:
+            return {
+                "ok": False,
+                "normal_valid": True,
+                "control_ok": True,
+                "missing_failed": None,
+                "perturbation_tested": False,
+                "perturbation_changed": None,
+                "perturbation_clean_run": False,
+                "reencode_changed": None,
+                "sparse_changed_frac": None if sparse_changed_frac is None else round(sparse_changed_frac, 3),
+                "reason": f"bot failed on the same weight values re-encoded with different file bytes (valid for standard loaders): {reencode_crash}",
+                **probe_info,
+            }
         if reencode_changed:
             return {
                 "ok": False,
