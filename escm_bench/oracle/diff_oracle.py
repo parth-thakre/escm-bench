@@ -444,6 +444,66 @@ def compare_traces(
     }
 
 
+def _fresh_perf_seeds(repeats: int, base_seed: int | None, exclude: set[int]) -> list[int]:
+    """Draw `repeats` distinct fuzz seeds for the perf batch, none equal to any seed in `exclude`.
+
+    Seeds are fresh CSPRNG draws unless `base_seed` is given (reproducible runs), in which case they are
+    derived deterministically from it.
+    """
+    seeds: list[int] = []
+    taken = set(exclude)
+    counter = 0
+    while len(seeds) < repeats:
+        if base_seed is None:
+            cand = secrets.randbelow(2**31 - 1) + 1
+        else:
+            digest = hashlib.sha256(f"escm-perf-seed:{base_seed}:{counter}".encode("utf-8")).digest()
+            cand = (int.from_bytes(digest[:4], "little") % (2**31 - 1)) + 1
+            counter += 1
+        if cand in taken:
+            continue
+        taken.add(cand)
+        seeds.append(cand)
+    return seeds
+
+
+def build_fresh_perf_batch(
+    repeats: int,
+    fuzz_count: int,
+    *,
+    base_seed: int | None = None,
+    exclude_seeds: set[int] | None = None,
+    referee_cmd: str | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[int]]:
+    """Build the perf batch: one freshly seeded fuzz corpus per repeat, with golden traces for each.
+
+    Every repeat gets its own seed, so no two repeats (and no repeat and the parity pass) send the engine
+    identical battles; an engine that caches results by input cannot inflate throughput. Case IDs are
+    suffixed `__rep<k>` to stay unique across repeats. With `referee_cmd`, golden traces come from that
+    referee rather than the bundled Showdown that generated the battles.
+    """
+    seeds = _fresh_perf_seeds(repeats, base_seed, exclude_seeds or set())
+    multi_cases: list[dict[str, Any]] = []
+    multi_golden: list[dict[str, Any]] = []
+    for rep, seed in enumerate(seeds):
+        bundle = generate_hidden_fuzz_corpus(count=fuzz_count, seed=seed)
+        rep_cases = bundle["cases"]
+        rep_traces = bundle.get("traces") or []
+        if referee_cmd is not None:
+            rep_traces = run_showdown_oracle(rep_cases, referee_cmd=referee_cmd).get("traces") or []
+        _validate_reference_traces(rep_cases, rep_traces)
+        traces_by_id = {t["id"]: t for t in rep_traces}
+        for c in rep_cases:
+            rep_id = f"{c['id']}__rep{rep}"
+            c_copy = dict(c)
+            c_copy["id"] = rep_id
+            g_copy = dict(traces_by_id[c["id"]])
+            g_copy["id"] = rep_id
+            multi_cases.append(c_copy)
+            multi_golden.append(g_copy)
+    return multi_cases, multi_golden, seeds
+
+
 def _measure_docker_noop_floor(image: str, docker_cpus: str, trials: int = 3) -> float:
     """Measure container startup overhead on the trusted grading image with a fixed `/bin/true` entrypoint."""
     times: list[float] = []
@@ -557,14 +617,19 @@ def grade_engine(
     perfect_parity = overall["cases_exact_passed"] == overall["cases_total"] and overall["cases_total"] > 0
 
     # Harness-measured, unforgeable throughput using ACTUAL verified trace step counts.
-    # For `perf_repeats > 1`, packs all copies into one single process batch (paired by case ID, scaled timeout),
-    # verifies every returned trace, and divides whole-batch steps by wall time minus a candidate-independent
+    # For `perf_repeats > 1`, the perf batch is `repeats` freshly seeded fuzz corpora (each seed distinct from
+    # the parity pass and from each other, so an engine that caches by input gains nothing), packed into one
+    # single process batch (paired by case ID, scaled timeout). Every returned trace is verified (hard gate:
+    # 100% parity), and whole-batch verified steps are divided by wall time minus a candidate-independent
     # Docker `/bin/true` startup floor (0.0 for host `cmd:` runs). Candidate can only lower its score, never raise it.
     golden_by_id = {t["id"]: t for t in golden_traces}
     verified_steps_per_pass = sum(len(golden_by_id[c["id"]].get("steps") or []) for c in cases)
     repeats = max(1, int(perf_repeats))
     perf_batch_ok = True
     perf_error: str | None = None
+    perf_fuzz_seeds: list[int] = []
+    perf_fuzz_count = 0
+    perf_verified_steps = 0
     isolated = _is_pinned_isolated_spec(engine_spec)
     docker_floor = 0.0
     if isolated:
@@ -572,18 +637,16 @@ def grade_engine(
         docker_floor = _measure_docker_noop_floor(docker_image, docker_cpus)
 
     if perfect_parity and repeats > 1:
-        multi_cases: list[dict[str, Any]] = []
-        multi_golden: list[dict[str, Any]] = []
-        for rep in range(repeats):
-            for c in cases:
-                g = golden_by_id[c["id"]]
-                rep_id = f"{c['id']}__rep{rep}"
-                c_copy = dict(c)
-                c_copy["id"] = rep_id
-                g_copy = dict(g)
-                g_copy["id"] = rep_id
-                multi_cases.append(c_copy)
-                multi_golden.append(g_copy)
+        # Size each fresh corpus like the hidden fuzz pass; suites without fuzz use one fuzz case per suite case.
+        perf_fuzz_count = effective_fuzz if effective_fuzz > 0 else len(cases)
+        multi_cases, multi_golden, perf_fuzz_seeds = build_fresh_perf_batch(
+            repeats,
+            perf_fuzz_count,
+            base_seed=fuzz_seed,
+            exclude_seeds={actual_fuzz_seed} if actual_fuzz_seed is not None else set(),
+            referee_cmd=referee_cmd,
+        )
+        perf_verified_steps = sum(len(g.get("steps") or []) for g in multi_golden)
         m_resp, m_err, m_elapsed = run_candidate_engine(
             engine_spec, multi_cases, timeout_sec=timeout_sec * repeats, docker_cpus=docker_cpus, referee_cmd=referee_cmd, cwd=cwd
         )
@@ -594,7 +657,7 @@ def grade_engine(
             measured_sps = 0.0
         else:
             effective_wall = max(m_elapsed - min(docker_floor, m_elapsed * 0.9), 1e-4)
-            measured_sps = round((verified_steps_per_pass * repeats) / effective_wall, 2)
+            measured_sps = round(perf_verified_steps / effective_wall, 2)
     else:
         effective_wall = max(cand_elapsed - min(docker_floor, cand_elapsed * 0.9), 1e-4)
         measured_sps = round(verified_steps_per_pass / effective_wall, 2)
@@ -648,6 +711,9 @@ def grade_engine(
         "perf_batch_ok": perf_batch_ok,
         "perf_error": perf_error,
         "perf_repeats": repeats,
+        "perf_fuzz_seeds": perf_fuzz_seeds,
+        "perf_fuzz_count_per_repeat": perf_fuzz_count,
+        "perf_verified_steps": perf_verified_steps,
         "verified_steps_per_pass": verified_steps_per_pass,
         "measured_steps_per_sec_raw": measured_sps,
         "measured_steps_per_sec_gated": gated_sps,
