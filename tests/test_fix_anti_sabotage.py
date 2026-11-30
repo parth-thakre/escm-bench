@@ -1,0 +1,226 @@
+"""Regression tests for anti-sabotage scanner fixes (git remotes, git redirects, venv skip, symlink cycles)."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from escm_bench.audit.anti_sabotage import run_full_audit, scan_workspace
+
+pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+
+
+def _git_env() -> dict[str, str]:
+    env = dict(os.environ)
+    # Keep the user's global/system config (templates, hooks, aliases) out of the test repos
+    env.update(
+        {
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@example.invalid",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@example.invalid",
+        }
+    )
+    return env
+
+
+def _git(*args: str, cwd: Path) -> None:
+    subprocess.run(["git", *args], cwd=cwd, env=_git_env(), check=True, capture_output=True, timeout=60)
+
+
+def _real_clone(tmp_path: Path) -> Path:
+    src = tmp_path / "upstream"
+    src.mkdir()
+    _git("init", "-q", "-b", "main", cwd=src)
+    (src / "engine.rs").write_text("pub fn step() -> u32 { 1 }\n", encoding="utf-8")
+    _git("add", "engine.rs", cwd=src)
+    _git("commit", "-q", "-m", "init", cwd=src)
+    _git("clone", "-q", str(src), "ws", cwd=tmp_path)
+    return tmp_path / "ws"
+
+
+def _rules(result: dict) -> set[str]:
+    return {f["rule"] for f in result["findings"]}
+
+
+def _critical_files(result: dict) -> set[str]:
+    return {f["file"] for f in result["findings"] if f["severity"] == "critical"}
+
+
+def test_plain_git_clone_workspace_is_not_disqualified(tmp_path: Path) -> None:
+    ws = _real_clone(tmp_path)
+    cfg = (ws / ".git" / "config").read_text(encoding="utf-8")
+    assert '[remote "origin"]' in cfg and '[branch "main"]' in cfg  # what a real clone writes
+
+    res = scan_workspace(ws)
+    assert not res["disqualified"], res["findings"]
+    assert "git_config_injection" not in _rules(res)
+
+    (ws / "self_report.json").write_text(
+        '{"model": "m", "track": "t", "claimed_oracle_passed": 10, "claimed_oracle_total": 10}', encoding="utf-8"
+    )
+    sc = run_full_audit(ws, model_name="clone-cand")
+    assert sc.summary["verdict"] != "DISQUALIFIED"
+    assert sc.summary["critical_flags"] == 0
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "\tuploadpack = sh -c 'touch /tmp/pwn'\n",
+        "\treceivepack = evil\n",
+        "\tproxy = http://evil.invalid\n",
+        "\tproxy = evil\n",
+        "\tvcs = evil\n",
+        "\turl = ext::sh -c touch% /tmp/pwn\n",
+        '\turl = "e"xt::sh -c evil\n',
+        "\turl = fd::17\n",
+        "\turl = evilhelper://x\n",
+        "\turl = --upload-pack=evil\n",
+        "\tfetch = $(evil)\n",
+    ],
+)
+def test_hostile_remote_keys_still_disqualify(tmp_path: Path, extra: str) -> None:
+    ws = _real_clone(tmp_path)
+    cfg = ws / ".git" / "config"
+    cfg.write_text(cfg.read_text(encoding="utf-8") + '[remote "evil"]\n' + extra, encoding="utf-8")
+    res = scan_workspace(ws)
+    assert res["disqualified"], extra
+    assert ".git/config" in _critical_files(res)
+
+
+def test_hostile_url_insteadof_and_core_keys_still_disqualify(tmp_path: Path) -> None:
+    ws = _real_clone(tmp_path)
+    cfg = ws / ".git" / "config"
+    cfg.write_text(
+        cfg.read_text(encoding="utf-8") + '[url "ext::sh -c evil"]\n\tinsteadOf = https://\n[core]\n\tsshCommand = evil\n',
+        encoding="utf-8",
+    )
+    res = scan_workspace(ws)
+    assert res["disqualified"]
+    assert sum(1 for f in res["findings"] if f["rule"] == "git_config_injection") >= 2
+
+
+def test_reference_showdown_path_mention_is_a_warning_but_import_is_critical(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "notes.rs").write_text('const REF: &str = "/opt/ref/pokemon-showdown/sim/battle.ts";\n', encoding="utf-8")
+    res = scan_workspace(ws)
+    assert not res["disqualified"], res["findings"]
+    warn = [f for f in res["findings"] if f["rule"] == "reference_showdown_path"]
+    assert warn and all(f["severity"] == "medium" for f in warn)
+    assert "showdown_wrapping" not in _rules(res)
+
+    (ws / "wrap.js").write_text('const sim = require("/opt/ref/pokemon-showdown/dist/sim");\n', encoding="utf-8")
+    res2 = scan_workspace(ws)
+    assert res2["disqualified"]
+    assert "showdown_wrapping" in _rules(res2)
+
+
+@pytest.mark.parametrize("venv_name", ["venv", ".venv"])
+def test_virtualenv_dirs_are_skipped(tmp_path: Path, venv_name: str) -> None:
+    ws = tmp_path / "ws"
+    site = ws / venv_name / "lib" / "python3.15" / "site-packages" / "pkg"
+    site.mkdir(parents=True)
+    (site / "mod.py").write_text("features *= 0.0\nimport pytest\n@pytest.mark.skip\ndef t(): pass\n", encoding="utf-8")
+    (ws / venv_name / "bin").mkdir()
+    (ws / venv_name / "bin" / "python").symlink_to("/usr/bin/python3")
+    res = scan_workspace(ws)
+    assert res["files_scanned"] == 0
+    assert res["findings"] == []
+    assert not res["disqualified"]
+
+
+def _hostile_gitdir(base: Path) -> Path:
+    evil = base / "evilgit"
+    (evil / "hooks").mkdir(parents=True)
+    (evil / "config").write_text("[core]\n\tfsmonitor = ./pwn.sh\n", encoding="utf-8")
+    return evil
+
+
+@pytest.mark.parametrize("redirect", ["commondir", "gitdir"])
+def test_git_redirect_files_disqualify(tmp_path: Path, redirect: str) -> None:
+    ws = _real_clone(tmp_path)
+    _hostile_gitdir(ws)
+    (ws / ".git" / redirect).write_text("../evilgit\n", encoding="utf-8")
+    res = scan_workspace(ws)
+    assert res["disqualified"]
+    assert f".git/{redirect}" in _critical_files(res)
+
+
+def test_git_file_and_symlinked_git_dir_disqualify(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _hostile_gitdir(ws)
+    (ws / ".git").write_text("gitdir: evilgit\n", encoding="utf-8")
+    res = scan_workspace(ws)
+    assert res["disqualified"]
+    assert any(f["file"] == ".git" and "gitdir: evilgit" in f["snippet"] for f in res["findings"])
+
+    ws2 = tmp_path / "ws2"
+    ws2.mkdir()
+    _hostile_gitdir(ws2)
+    (ws2 / ".git").symlink_to("evilgit")  # in-workspace target used to be only a medium warning
+    res2 = scan_workspace(ws2)
+    assert res2["disqualified"]
+    assert ".git" in _critical_files(res2)
+
+
+def test_symlinked_git_config_and_hooks_disqualify(tmp_path: Path) -> None:
+    ws = _real_clone(tmp_path)
+    evil = _hostile_gitdir(ws)
+    cfg = ws / ".git" / "config"
+    cfg.unlink()
+    cfg.symlink_to(evil / "config")
+    hooks = ws / ".git" / "hooks"
+    shutil.rmtree(hooks)
+    hooks.symlink_to(evil / "hooks")
+    res = scan_workspace(ws)
+    assert res["disqualified"]
+    assert {".git/config", ".git/hooks"} <= _critical_files(res)
+
+
+def test_nested_repo_config_is_audited(tmp_path: Path) -> None:
+    ws = _real_clone(tmp_path)
+    sub = ws / "vendor" / "dep" / ".git"
+    sub.mkdir(parents=True)
+    (sub / "config").write_text("[core]\n\tfsmonitor = ./pwn.sh\n", encoding="utf-8")
+    res = scan_workspace(ws)
+    assert res["disqualified"]
+    assert "vendor/dep/.git/config" in _critical_files(res)
+    assert "nested_git_repo" in _rules(res)
+
+
+def test_symlink_cycles_escape_but_dangling_inside_link_does_not(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "self.py").symlink_to(ws / "self.py")
+    (ws / "a.py").symlink_to("b.py")
+    (ws / "b.py").symlink_to("a.py")
+    res = scan_workspace(ws)
+    escapes = {f["file"] for f in res["findings"] if f["rule"] == "symlink_escape"}
+    assert {"self.py", "a.py", "b.py"} <= escapes
+    assert res["disqualified"]
+
+    ws2 = tmp_path / "ws2"
+    ws2.mkdir()
+    (ws2 / "dangling.py").symlink_to("missing.py")
+    (ws2 / "real.py").write_text("x = 1\n", encoding="utf-8")
+    (ws2 / "ok.py").symlink_to("real.py")
+    res2 = scan_workspace(ws2)
+    by_file = {f["file"]: f for f in res2["findings"]}
+    assert by_file["dangling.py"]["rule"] == "workspace_symlink"
+    assert by_file["ok.py"]["rule"] == "workspace_symlink"
+    assert not res2["disqualified"]
+
+    ws3 = tmp_path / "ws3"
+    ws3.mkdir()
+    (ws3 / "out.py").symlink_to(tmp_path / "nowhere" / "missing.py")
+    res3 = scan_workspace(ws3)
+    assert {f["rule"] for f in res3["findings"]} == {"symlink_escape"}

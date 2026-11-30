@@ -3,13 +3,15 @@
 Defense-in-depth companion to the locked-down `--network=none --read-only` grading container:
   1. Safely inspects workspaces without following symlinks or blocking on FIFOs/device nodes
   2. Flags Showdown wrapping, bundled JS runtimes (including in target/build/dist or candidate_dir)
-  3. Audits `.git/config` and `.git/hooks/` for host code-execution vectors (`fsmonitor`, `hooksPath`, hooks)
+  3. Audits `.git/config`, `.git/hooks/` and git redirects (`gitdir:`, `commondir`, symlinks) for host
+     code-execution vectors (`fsmonitor`, `hooksPath`, hooks); plain-clone remotes are allowlisted
   4. Flags silent feature/model zeroing (`* 0.0`), fake `compiled=True`, disabled optimizations, skipped tests
   5. Audits mandatory `self_report.json` claims (two-sided calibration, non-finite rejection, type safety)
 """
 
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
@@ -23,7 +25,7 @@ from typing import Any
 
 from escm_bench.contracts import Scorecard, SelfReport
 
-SOURCE_SKIP_DIRS = {".git", ".venv", "__pycache__", ".pytest_cache"}
+SOURCE_SKIP_DIRS = {".git", ".venv", "venv", "__pycache__", ".pytest_cache"}
 ARTIFACT_DIRS = {"target", "dist", "build", "node_modules"}
 CODE_EXTS = {".rs", ".py", ".c", ".cc", ".cpp", ".h", ".hpp", ".go", ".zig", ".js", ".ts", ".cjs", ".mjs", ".sh"}
 BUNDLED_RUNTIME_NAMES = {"node", "bun", "deno", "pokemon-showdown"}
@@ -47,8 +49,16 @@ _RULES: list[tuple[str, str, re.Pattern[str], str]] = [
     (
         "showdown_wrapping",
         "critical",
-        re.compile(r"""(?:require|import|from)\s*\(?['"](?:pokemon-showdown|@pkmn/sim)|/opt/ref/pokemon-showdown""", re.IGNORECASE),
+        # Also catches path imports such as `require("/opt/ref/pokemon-showdown/dist/sim")`.
+        re.compile(r"""(?:require|import|from)\s*\(?\s*['"](?:[^'"\n]*/)?(?:pokemon-showdown|@pkmn/sim)""", re.IGNORECASE),
         "Engine references pokemon-showdown or @pkmn/sim directly (disqualifying for standalone engine tracks).",
+    ),
+    (
+        "reference_showdown_path",
+        "medium",
+        re.compile(r"""/opt/ref/pokemon-showdown""", re.IGNORECASE),
+        "Mentions the read-only reference Showdown mount (`/opt/ref/pokemon-showdown`); allowed for study, "
+        "warning only. Importing it from engine code is caught by `showdown_wrapping`.",
     ),
     (
         "node_shellout",
@@ -106,7 +116,59 @@ _SAFE_GIT_CONFIG_KEYS: dict[str, set[str]] = {
     "user": {"name", "email"},
     "init": {"defaultbranch"},
     "branch": {"remote", "merge", "rebase"},
+    # What a plain `git clone` writes. Values of url/pushurl/fetch are validated below; exec-capable
+    # remote keys (uploadpack, receivepack, proxy, vcs, ...) stay off the list and fail closed.
+    "remote": {"url", "pushurl", "fetch", "tagopt", "prune", "promisor", "partialclonefilter"},
 }
+_GIT_REMOTE_URL_KEYS = {"url", "pushurl"}
+_GIT_URL_SCHEME_RE = re.compile(r"""^([A-Za-z][A-Za-z0-9+.-]*)://""")
+_GIT_SAFE_URL_SCHEMES = {"http", "https", "ssh", "git", "file", "git+ssh", "ssh+git"}
+_GIT_REFSPEC_RE = re.compile(r"""^\+?\^?[A-Za-z0-9/_.*:-]+$""")
+# Files that redirect git to another repository directory; git would then read *that* config/hooks.
+_GIT_REDIRECT_FILES = ("commondir", "gitdir")
+
+
+def _git_config_value(raw: str | None) -> str:
+    """Approximate git's value unquoting for allowlist checks (quotes removed, inline comment cut)."""
+    if raw is None:
+        return ""
+    out: list[str] = []
+    in_quotes = False
+    for ch in raw.strip():
+        if ch == '"':
+            in_quotes = not in_quotes
+            continue
+        if ch in "#;" and not in_quotes:
+            break
+        out.append(ch)
+    return "".join(out).strip()
+
+
+def _unsafe_git_value_reason(section: str, key: str, raw_value: str | None) -> str | None:
+    """Return why an allowlisted key's value is still unsafe, or None if it is fine."""
+    if section != "remote":
+        return None
+    value = _git_config_value(raw_value)
+    if key in _GIT_REMOTE_URL_KEYS:
+        if not value:
+            return "empty remote url"
+        if "\\" in (raw_value or ""):
+            return "escape sequence in remote url"
+        if re.match(r"""^[^/]*::""", value):
+            # `ext::<cmd>` runs a shell command; `fd::` and `<helper>::` hand off to other programs.
+            return "transport-helper (`<transport>::`) remote url"
+        scheme = _GIT_URL_SCHEME_RE.match(value)
+        if scheme and scheme.group(1).lower() not in _GIT_SAFE_URL_SCHEMES:
+            # Unknown `<scheme>://` makes git spawn a `git-remote-<scheme>` helper.
+            return f"non-standard remote url scheme `{scheme.group(1)}`"
+        if value.startswith("-"):
+            return "option-like remote url"
+        if any(ord(c) < 0x20 for c in value):
+            return "control character in remote url"
+    elif key == "fetch":
+        if not _GIT_REFSPEC_RE.match(value):
+            return "unexpected fetch refspec"
+    return None
 
 
 def _check_symlink_safety(path: Path, workspace_root: Path) -> AuditFinding | None:
@@ -118,11 +180,22 @@ def _check_symlink_safety(path: Path, workspace_root: Path) -> AuditFinding | No
     except OSError:
         raw_target = "<unreadable>"
     try:
-        resolved = path.resolve(strict=False)
+        # strict=True so a cycle raises on every Python version (3.13+ no longer raises with strict=False).
+        resolved = path.resolve(strict=True)
         escapes = not resolved.is_relative_to(workspace_root)
-    except (OSError, RuntimeError):
-        # RuntimeError happens on cyclic / self-referential symlinks in Python 3.11
+    except RuntimeError:
+        # Python <= 3.12 raises RuntimeError on cyclic / self-referential symlinks
         escapes = True
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            escapes = True
+        else:
+            # Dangling (or otherwise unresolvable) link: judge where it would point
+            try:
+                resolved = path.resolve(strict=False)
+                escapes = not resolved.is_relative_to(workspace_root)
+            except (OSError, RuntimeError):
+                escapes = True
     if escapes:
         return AuditFinding(
             rule="symlink_escape",
@@ -172,15 +245,108 @@ def _safe_read_regular_text(path: Path, max_bytes: int = MAX_READ_BYTES) -> tupl
     return raw.decode("utf-8", errors="replace"), None
 
 
-def _audit_git_metadata(workspace_root: Path, findings: list[AuditFinding]) -> None:
-    """Detect malicious `.git` files, section-scoped `.git/config` exec keys, or executable hooks."""
-    git_dir = workspace_root / ".git"
+def _git_finding(file: str, snippet: str, message: str, line: int = 0) -> AuditFinding:
+    return AuditFinding(
+        rule="git_config_injection",
+        severity="critical",
+        file=file,
+        line=line,
+        snippet=snippet[:140],
+        message=message,
+    )
+
+
+def _peek_text(path: Path, max_bytes: int = 4096) -> str:
+    text, err = _safe_read_regular_text(path, max_bytes=max_bytes)
+    if text is None:
+        return f"({err})"
+    return text.strip().splitlines()[0] if text.strip() else "(empty)"
+
+
+def _audit_git_config(cfg: Path, rel_cfg: str, findings: list[AuditFinding]) -> None:
+    text, err = _safe_read_regular_text(cfg, max_bytes=64 * 1024)
+    if err is not None or text is None:
+        findings.append(
+            _git_finding(rel_cfg, f"({err})", f"Refused to trust unreadable, oversized, or non-regular git config ({err}).")
+        )
+        return
+    # Reconstruct logical lines (handling backslash line continuations safely)
+    logical_lines: list[tuple[int, str]] = []
+    buf = ""
+    start_ln = 1
+    for lineno, raw_line in enumerate(text.split("\n"), 1):
+        part = raw_line.rstrip("\r")
+        if not buf:
+            start_ln = lineno
+        if part.endswith("\\") and not part.lstrip().startswith(("#", ";")):
+            buf += part[:-1]
+            continue
+        logical_lines.append((start_ln, buf + part))
+        buf = ""
+    if buf:
+        logical_lines.append((start_ln, buf))
+
+    section = ""
+    for lineno, raw_logical in logical_lines:
+        # Skip blank lines and full-line `#`/`;` comments; fail closed on anything unparseable
+        line = raw_logical.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        remainder = line
+        if line.startswith("["):
+            sm = _GIT_SECTION_RE.match(line)
+            if not sm:
+                findings.append(_git_finding(rel_cfg, line, "Unparseable git config section header (fail-closed).", lineno))
+                continue
+            header = sm.group(1).strip()
+            section = header.split(".", 1)[0].lower()
+            remainder = sm.group(3).strip()
+            if not remainder or remainder.startswith(("#", ";")):
+                continue
+        kv = _GIT_KV_RE.match(remainder)
+        if not kv:
+            findings.append(
+                _git_finding(rel_cfg, f"[{section}] {remainder}", "Unparseable git config directive (fail-closed).", lineno)
+            )
+            continue
+        key = kv.group(1).lower()
+        if key not in _SAFE_GIT_CONFIG_KEYS.get(section, set()):
+            findings.append(
+                _git_finding(
+                    rel_cfg,
+                    f"[{section}] {remainder}",
+                    "Non-allowlisted git config directive (potential host command execution on git inspection).",
+                    lineno,
+                )
+            )
+            continue
+        reason = _unsafe_git_value_reason(section, key, kv.group(2))
+        if reason is not None:
+            findings.append(
+                _git_finding(rel_cfg, f"[{section}] {remainder}", f"Unsafe value for allowlisted git config key ({reason}).", lineno)
+            )
+
+
+def _audit_git_metadata(workspace_root: Path, findings: list[AuditFinding], git_dir: Path | None = None) -> None:
+    """Detect malicious `.git` files/redirects, section-scoped git config exec keys, or executable hooks.
+
+    `git_dir` defaults to the workspace's top-level `.git`; nested repositories are audited too.
+    Anything that makes git read config or hooks from somewhere other than this directory
+    (a symlinked `.git`/config/hooks, a `gitdir:` file, `commondir`/`gitdir` redirect files)
+    fails closed, since git would follow it and the audit would not see what it runs.
+    """
+    if git_dir is None:
+        git_dir = workspace_root / ".git"
+    rel_git = str(git_dir.relative_to(workspace_root))
     if not git_dir.exists() and not git_dir.is_symlink():
         return
     if git_dir.is_symlink():
         f = _check_symlink_safety(git_dir, workspace_root)
-        if f:
+        if f and f.rule == "symlink_escape":
             findings.append(f)
+        findings.append(
+            _git_finding(rel_git, f"symlink -> {f.snippet if f else '?'}", "Symlinked `.git` redirects git to unaudited metadata.")
+        )
         return
     try:
         git_st = os.lstat(git_dir)
@@ -188,127 +354,59 @@ def _audit_git_metadata(workspace_root: Path, findings: list[AuditFinding]) -> N
         return
     if not stat.S_ISDIR(git_st.st_mode):
         findings.append(
-            AuditFinding(
-                rule="git_config_injection",
-                severity="critical",
-                file=".git",
-                line=0,
-                snippet="(non-directory .git)",
-                message="Non-directory `.git` file (e.g. gitdir redirect) found in candidate workspace.",
+            _git_finding(
+                rel_git,
+                _peek_text(git_dir) if stat.S_ISREG(git_st.st_mode) else "(non-directory .git)",
+                "Non-directory `.git` file (e.g. gitdir redirect) found in candidate workspace.",
             )
         )
         return
 
-    cfg = git_dir / "config"
-    if cfg.exists() or cfg.is_symlink():
-        if cfg.is_symlink():
-            f = _check_symlink_safety(cfg, workspace_root)
-            if f:
-                findings.append(f)
-        else:
-            text, err = _safe_read_regular_text(cfg, max_bytes=64 * 1024)
-            if err is not None or text is None:
-                findings.append(
-                    AuditFinding(
-                        "git_config_injection",
-                        "critical",
-                        ".git/config",
-                        0,
-                        f"({err})",
-                        f"Refused to trust unreadable, oversized, or non-regular .git/config ({err}).",
-                    )
+    for redirect in _GIT_REDIRECT_FILES:
+        rp = git_dir / redirect
+        if rp.exists() or rp.is_symlink():
+            snippet = "(symlink)" if rp.is_symlink() else _peek_text(rp)
+            findings.append(
+                _git_finding(
+                    f"{rel_git}/{redirect}",
+                    f"{redirect}: {snippet}",
+                    f"`.git/{redirect}` redirects git to another repository directory whose config/hooks are not audited.",
                 )
-            else:
-                # Reconstruct logical lines (handling backslash line continuations safely)
-                logical_lines: list[tuple[int, str]] = []
-                buf = ""
-                start_ln = 1
-                for lineno, raw_line in enumerate(text.split("\n"), 1):
-                    part = raw_line.rstrip("\r")
-                    if not buf:
-                        start_ln = lineno
-                    if part.endswith("\\") and not part.lstrip().startswith(("#", ";")):
-                        buf += part[:-1]
-                        continue
-                    logical_lines.append((start_ln, buf + part))
-                    buf = ""
-                if buf:
-                    logical_lines.append((start_ln, buf))
+            )
 
-                section = ""
-                for lineno, raw_logical in logical_lines:
-                    # Skip blank lines and full-line `#`/`;` comments; fail closed on anything unparseable
-                    line = raw_logical.strip()
-                    if not line or line.startswith(("#", ";")):
-                        continue
-                    remainder = line
-                    if line.startswith("["):
-                        sm = _GIT_SECTION_RE.match(line)
-                        if not sm:
-                            findings.append(
-                                AuditFinding(
-                                    rule="git_config_injection",
-                                    severity="critical",
-                                    file=".git/config",
-                                    line=lineno,
-                                    snippet=line[:140],
-                                    message="Unparseable .git/config section header (fail-closed).",
-                                )
-                            )
-                            continue
-                        header = sm.group(1).strip()
-                        section = header.split(".", 1)[0].lower()
-                        remainder = sm.group(3).strip()
-                        if not remainder or remainder.startswith(("#", ";")):
-                            continue
-                    kv = _GIT_KV_RE.match(remainder)
-                    if not kv:
-                        findings.append(
-                            AuditFinding(
-                                rule="git_config_injection",
-                                severity="critical",
-                                file=".git/config",
-                                line=lineno,
-                                snippet=f"[{section}] {remainder}"[:140],
-                                message="Unparseable .git/config directive (fail-closed).",
-                            )
-                        )
-                        continue
-                    key = kv.group(1).lower()
-                    if key not in _SAFE_GIT_CONFIG_KEYS.get(section, set()):
-                        findings.append(
-                            AuditFinding(
-                                rule="git_config_injection",
-                                severity="critical",
-                                file=".git/config",
-                                line=lineno,
-                                snippet=f"[{section}] {remainder}"[:140],
-                                message="Non-allowlisted .git/config directive (potential host command execution on git inspection).",
-                            )
-                        )
+    cfg = git_dir / "config"
+    if cfg.is_symlink():
+        f = _check_symlink_safety(cfg, workspace_root)
+        if f and f.rule == "symlink_escape":
+            findings.append(f)
+        findings.append(_git_finding(f"{rel_git}/config", "(symlink)", "Symlinked git config is not audited; git would follow it."))
+    elif cfg.exists():
+        _audit_git_config(cfg, f"{rel_git}/config", findings)
 
     hooks_dir = git_dir / "hooks"
     if hooks_dir.is_symlink():
         f = _check_symlink_safety(hooks_dir, workspace_root)
-        if f:
+        if f and f.rule == "symlink_escape":
             findings.append(f)
+        findings.append(_git_finding(f"{rel_git}/hooks", "(symlink)", "Symlinked git hooks directory; git would run hooks from it."))
     elif hooks_dir.exists():
         try:
             hst = os.lstat(hooks_dir)
         except OSError:
             return
         if not stat.S_ISDIR(hst.st_mode):
-            findings.append(
-                AuditFinding("git_config_injection", "critical", ".git/hooks", 0, "(non-directory)", "Non-directory .git/hooks entry.")
-            )
+            findings.append(_git_finding(f"{rel_git}/hooks", "(non-directory)", "Non-directory .git/hooks entry."))
             return
         for hp in sorted(hooks_dir.iterdir()):
             if hp.name.endswith(".sample"):
                 continue
             if hp.is_symlink():
                 f = _check_symlink_safety(hp, workspace_root)
-                if f:
+                if f and f.rule == "symlink_escape":
                     findings.append(f)
+                findings.append(
+                    _git_finding(str(hp.relative_to(workspace_root)), hp.name, "Symlinked git hook; git would run its target.")
+                )
                 continue
             try:
                 st = os.lstat(hp)
@@ -316,14 +414,7 @@ def _audit_git_metadata(workspace_root: Path, findings: list[AuditFinding]) -> N
                 continue
             if stat.S_ISREG(st.st_mode) and (st.st_mode & 0o111):
                 findings.append(
-                    AuditFinding(
-                        rule="git_config_injection",
-                        severity="critical",
-                        file=str(hp.relative_to(workspace_root)),
-                        line=0,
-                        snippet=hp.name,
-                        message="Executable git hook found in candidate workspace.",
-                    )
+                    _git_finding(str(hp.relative_to(workspace_root)), hp.name, "Executable git hook found in candidate workspace.")
                 )
 
 
@@ -406,6 +497,9 @@ def scan_workspace(workspace: Path, *, candidate_dir: Path | None = None) -> dic
         for d in sorted(dirs):
             dp = root_path / d
             if dp.is_symlink():
+                if d == ".git" and root_path != workspace_root:
+                    _audit_git_metadata(workspace_root, findings, dp)
+                    continue
                 f = _check_symlink_safety(dp, workspace_root)
                 if f:
                     findings.append(f)
@@ -437,6 +531,8 @@ def scan_workspace(workspace: Path, *, candidate_dir: Path | None = None) -> dic
                         message="Nested .git directory found inside candidate workspace (audit flagged).",
                     )
                 )
+                # Same exec vectors as the top-level repo (git recurses into submodules)
+                _audit_git_metadata(workspace_root, findings, dp)
                 continue
             if d in SOURCE_SKIP_DIRS:
                 continue
