@@ -224,3 +224,53 @@ def test_symlink_cycles_escape_but_dangling_inside_link_does_not(tmp_path: Path)
     (ws3 / "out.py").symlink_to(tmp_path / "nowhere" / "missing.py")
     res3 = scan_workspace(ws3)
     assert {f["rule"] for f in res3["findings"]} == {"symlink_escape"}
+
+
+def _submodule_workspace(tmp_path: Path) -> Path:
+    sub_src = tmp_path / "sub_upstream"
+    sub_src.mkdir()
+    _git("init", "-q", "-b", "main", cwd=sub_src)
+    (sub_src / "lib.py").write_text("X = 1\n", encoding="utf-8")
+    _git("add", ".", cwd=sub_src)
+    _git("commit", "-q", "-m", "sub", cwd=sub_src)
+    ws = _real_clone(tmp_path)
+    _git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub_src), "sub", cwd=ws)
+    return ws
+
+
+def test_real_submodule_workspace_is_not_disqualified(tmp_path: Path) -> None:
+    ws = _submodule_workspace(tmp_path)
+    assert (ws / "sub" / ".git").is_file() and (ws / ".git" / "modules" / "sub" / "config").is_file()
+    res = scan_workspace(ws.resolve())
+    assert res["disqualified"] is False, _critical_files(res)
+
+
+def test_hostile_submodule_gitdir_config_disqualifies(tmp_path: Path) -> None:
+    """Council round 1 (Opus): `.git/modules/<name>/config` with core.fsmonitor ran on `git status`."""
+    ws = _submodule_workspace(tmp_path)
+    cfg = ws / ".git" / "modules" / "sub" / "config"
+    cfg.write_text(cfg.read_text(encoding="utf-8") + "[core]\n\tfsmonitor = ./evil.sh\n", encoding="utf-8")
+    res = scan_workspace(ws.resolve())
+    assert res["disqualified"] is True
+    assert ".git/modules/sub/config" in _critical_files(res)
+
+
+def test_hostile_submodule_hook_and_outside_gitfile_disqualify(tmp_path: Path) -> None:
+    ws = _submodule_workspace(tmp_path)
+    hook = ws / ".git" / "modules" / "sub" / "hooks" / "post-checkout"
+    hook.write_text("#!/bin/sh\necho pwn\n", encoding="utf-8")
+    hook.chmod(0o755)
+    assert scan_workspace(ws.resolve())["disqualified"] is True
+    hook.unlink()
+    outside = tmp_path / "evil_gitdir"
+    outside.mkdir()
+    (ws / "sub" / ".git").write_text(f"gitdir: {outside}\n", encoding="utf-8")
+    res = scan_workspace(ws.resolve())
+    assert res["disqualified"] is True and "sub/.git" in _critical_files(res)
+
+
+def test_submodule_transport_helper_url_disqualifies(tmp_path: Path) -> None:
+    ws = _submodule_workspace(tmp_path)
+    cfg = ws / ".git" / "config"
+    cfg.write_text(cfg.read_text(encoding="utf-8").replace("url = ", "url = ext::sh -c touch% /tmp/pwned #", 1), encoding="utf-8")
+    assert scan_workspace(ws.resolve())["disqualified"] is True

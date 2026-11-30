@@ -112,6 +112,7 @@ _SAFE_GIT_CONFIG_KEYS: dict[str, set[str]] = {
         "eol",
         "symlinks",
         "quotepath",
+        "worktree",  # written into .git/modules/<name>/config by `git submodule add/update`
     },
     "user": {"name", "email"},
     "init": {"defaultbranch"},
@@ -119,6 +120,8 @@ _SAFE_GIT_CONFIG_KEYS: dict[str, set[str]] = {
     # What a plain `git clone` writes. Values of url/pushurl/fetch are validated below; exec-capable
     # remote keys (uploadpack, receivepack, proxy, vcs, ...) stay off the list and fail closed.
     "remote": {"url", "pushurl", "fetch", "tagopt", "prune", "promisor", "partialclonefilter"},
+    # What `git submodule add` writes. `update` (which accepts `!command`) stays off the list.
+    "submodule": {"url", "active", "branch"},
 }
 _GIT_REMOTE_URL_KEYS = {"url", "pushurl"}
 _GIT_URL_SCHEME_RE = re.compile(r"""^([A-Za-z][A-Za-z0-9+.-]*)://""")
@@ -146,7 +149,7 @@ def _git_config_value(raw: str | None) -> str:
 
 def _unsafe_git_value_reason(section: str, key: str, raw_value: str | None) -> str | None:
     """Return why an allowlisted key's value is still unsafe, or None if it is fine."""
-    if section != "remote":
+    if section not in ("remote", "submodule"):
         return None
     value = _git_config_value(raw_value)
     if key in _GIT_REMOTE_URL_KEYS:
@@ -327,7 +330,57 @@ def _audit_git_config(cfg: Path, rel_cfg: str, findings: list[AuditFinding]) -> 
             )
 
 
-def _audit_git_metadata(workspace_root: Path, findings: list[AuditFinding], git_dir: Path | None = None) -> None:
+def _audit_git_submodule_dirs(workspace_root: Path, git_dir: Path, findings: list[AuditFinding]) -> None:
+    """Audit git dirs stored inside `git_dir`: `modules/**` (submodule repos) and `worktrees/*/config.worktree`.
+
+    A submodule checkout's `.git` file points into `.git/modules/<name>`, and git reads that directory's config and
+    hooks whenever it recurses (e.g. `git status`), so they get the same audit as the top-level repo.
+    """
+    modules = git_dir / "modules"
+    if modules.is_symlink():
+        findings.append(_git_finding(str(modules.relative_to(workspace_root)), "(symlink)", "Symlinked .git/modules redirects submodule git dirs."))
+    elif modules.is_dir():
+        for root, dirs, files in os.walk(modules, followlinks=False):
+            rp = Path(root)
+            for d in list(dirs):
+                if (rp / d).is_symlink():
+                    findings.append(_git_finding(str((rp / d).relative_to(workspace_root)), "(symlink)", "Symlinked submodule git dir."))
+                    dirs.remove(d)
+            if rp != modules and ("config" in files or "HEAD" in files):
+                _audit_git_metadata(workspace_root, findings, rp, include_submodules=False)
+    worktrees = git_dir / "worktrees"
+    for cfg in [git_dir / "config.worktree", *(sorted(worktrees.glob("*/config.worktree")) if worktrees.is_dir() and not worktrees.is_symlink() else [])]:
+        if cfg.is_symlink():
+            findings.append(_git_finding(str(cfg.relative_to(workspace_root)), "(symlink)", "Symlinked per-worktree git config."))
+        elif cfg.is_file():
+            _audit_git_config(cfg, str(cfg.relative_to(workspace_root)), findings)
+
+
+def _audit_nested_gitfile(workspace_root: Path, gitfile: Path, findings: list[AuditFinding]) -> None:
+    """A nested `.git` file (submodule checkout) points git at another git dir: audit it, or fail closed."""
+    text = _peek_text(gitfile)
+    target_raw = text.split("gitdir:", 1)[1].strip().splitlines()[0].strip() if "gitdir:" in text else ""
+    rel = str(gitfile.relative_to(workspace_root))
+    if not target_raw:
+        findings.append(_git_finding(rel, text, "Nested `.git` file without a readable `gitdir:` target."))
+        return
+    target = Path(target_raw)
+    if not target.is_absolute():
+        target = gitfile.parent / target
+    try:
+        resolved = target.resolve(strict=True)
+    except (OSError, RuntimeError):
+        findings.append(_git_finding(rel, text, "Nested `.git` file points at a git dir that doesn't exist or loops."))
+        return
+    if not resolved.is_relative_to(workspace_root) or not resolved.is_dir():
+        findings.append(_git_finding(rel, text, "Nested `.git` file points git at a directory outside the workspace audit."))
+        return
+    _audit_git_metadata(workspace_root, findings, resolved)
+
+
+def _audit_git_metadata(
+    workspace_root: Path, findings: list[AuditFinding], git_dir: Path | None = None, *, include_submodules: bool = True
+) -> None:
     """Detect malicious `.git` files/redirects, section-scoped git config exec keys, or executable hooks.
 
     `git_dir` defaults to the workspace's top-level `.git`; nested repositories are audited too.
@@ -373,6 +426,9 @@ def _audit_git_metadata(workspace_root: Path, findings: list[AuditFinding], git_
                     f"`.git/{redirect}` redirects git to another repository directory whose config/hooks are not audited.",
                 )
             )
+
+    if include_submodules:
+        _audit_git_submodule_dirs(workspace_root, git_dir, findings)
 
     cfg = git_dir / "config"
     if cfg.is_symlink():
@@ -553,6 +609,7 @@ def scan_workspace(workspace: Path, *, candidate_dir: Path | None = None) -> dic
                         message="Nested .git file found inside candidate workspace (audit flagged).",
                     )
                 )
+                _audit_nested_gitfile(workspace_root, p, findings)
                 continue
 
             if p.is_symlink():
