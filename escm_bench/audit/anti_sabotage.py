@@ -116,7 +116,8 @@ _SAFE_GIT_CONFIG_KEYS: dict[str, set[str]] = {
     },
     "user": {"name", "email"},
     "init": {"defaultbranch"},
-    "branch": {"remote", "merge", "rebase"},
+    "branch": {"remote", "merge", "rebase", "vscode-merge-base"},  # VS Code writes vscode-merge-base
+    "pull": {"rebase", "ff"},  # git suggests `git config pull.rebase false` on the first divergent pull
     # What a plain `git clone` writes. Values of url/pushurl/fetch are validated below; exec-capable
     # remote keys (uploadpack, receivepack, proxy, vcs, ...) stay off the list and fail closed.
     "remote": {"url", "pushurl", "fetch", "tagopt", "prune", "promisor", "partialclonefilter"},

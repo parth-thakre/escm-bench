@@ -274,3 +274,10 @@ def test_submodule_transport_helper_url_disqualifies(tmp_path: Path) -> None:
     cfg = ws / ".git" / "config"
     cfg.write_text(cfg.read_text(encoding="utf-8").replace("url = ", "url = ext::sh -c touch% /tmp/pwned #", 1), encoding="utf-8")
     assert scan_workspace(ws.resolve())["disqualified"] is True
+
+
+def test_benign_pull_and_vscode_keys_do_not_disqualify(tmp_path: Path) -> None:
+    ws = _real_clone(tmp_path)
+    _git("config", "pull.rebase", "false", cwd=ws)
+    _git("config", "branch.main.vscode-merge-base", "origin/main", cwd=ws)
+    assert scan_workspace(ws.resolve())["disqualified"] is False
