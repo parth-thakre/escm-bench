@@ -355,3 +355,64 @@ def test_grade_submission_h2h_pillar_failure_does_not_abort_arena(tmp_path: Path
     assert "referee binary missing" in sc.summary["pillar_errors"]["h2h"]
     assert sc.summary["arena_snowball_mean"] == 4.0
     assert sc.details["h2h"] is None
+
+
+# ---------------------------------------------------------------- council round 1
+
+
+def test_missing_candidate_executable_loses_instead_of_playing_first_legal(tmp_path: Path, fake_referee: str) -> None:
+    scen = _scen_file(tmp_path, ["ok1", "ok2"])
+    ghost = SubprocessBot(str(tmp_path / "no_such_bot"), name="ghost", timeout_sec=2.0)
+    card = run_head_to_head(ghost, FirstLegalBot(), scenarios_file=scen, referee_cmd=fake_referee, seeds_per_scenario=1, base_seed=1)
+    s = card.summary
+    assert s["candidate_fault_battles"] == 4 and s["candidate_win_rate_pct"] == 0.0, s
+    assert all("spawn error" in b["error"] for b in card.details["battles"])
+
+    arena = run_arena_suite(SubprocessBot(str(tmp_path / "no_such_bot"), name="ghost", timeout_sec=2.0),
+                            scenarios_file=scen, referee_cmd=fake_referee, seeds_per_scenario=1)
+    assert arena.summary["snowball_reward_mean"] == 0.0, arena.summary
+
+
+def test_missing_baseline_executable_errors_the_battles(tmp_path: Path, fake_referee: str) -> None:
+    scen = _scen_file(tmp_path, ["ok1"])
+    ghost = SubprocessBot(str(tmp_path / "no_such_baseline"), name="ghost-base", timeout_sec=2.0)
+    card = run_head_to_head(FirstLegalBot(), ghost, scenarios_file=scen, referee_cmd=fake_referee, seeds_per_scenario=1, base_seed=1)
+    s = card.summary
+    assert s["errored_battles"] == 2 and s["battles"] == 0, s
+    assert all("baseline bot failed" in b["error"] for b in card.details["battles"])
+
+
+def test_cli_random_candidate_does_not_depend_on_replay_seed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from escm_bench import cli as cli_mod
+
+    picks: list[list[int]] = []
+
+    def fake_h2h(**kw: Any) -> Scorecard:
+        legal = [{"id": i} for i in range(1, 9)]
+        picks.append([kw["candidate_bot"].choose_action({}, legal).action_id for _ in range(12)])
+        return Scorecard("r", "h2h", "m", "h2h", summary={})
+
+    monkeypatch.setattr(cli_mod, "run_head_to_head", fake_h2h)
+    base = ["h2h", "--candidate-bot", "random", "--baseline-bot", "first-legal", "--results-dir", str(tmp_path)]
+    for extra in ([], ["--seed", "123"]):
+        cli_mod.main(base + extra)
+    assert len(picks) == 2 and picks[0] == picks[1]
+
+
+def test_full_build_suite_key_hashes_baseline_bot_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_h2h(**kw: Any) -> Scorecard:
+        kw["candidate_bot"].close()
+        kw["baseline_bot"].close()
+        return Scorecard("r", "full_build_h2h", "m", "h2h", summary={"battles": 0, "candidate_win_rate_pct": 0.0,
+                         "candidate_legality_pct": 0.0, "boss_snowball_delta": 0.0, "base_seed": 1})
+
+    monkeypatch.setattr(submission_mod, "run_head_to_head", fake_h2h)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    common = dict(fuzz_count=0, arena_seeds=0, h2h_seeds=1, allow_host_exec=True, allow_missing_report=True,
+                  bot_cmd_override=_write_bot(tmp_path), scenario_names=["route_ambush_2v6"])
+    keys = [
+        submission_mod.grade_submission(ws, "m", baseline_bot=SubprocessBot(cmd, name="same-name"), **common).summary["suite_key"]
+        for cmd in ("python3 bot_a.py", "python3 bot_b.py")
+    ]
+    assert keys[0] != keys[1]

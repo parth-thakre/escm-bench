@@ -110,8 +110,13 @@ def _run_one_h2h_battle(
                     dec = candidate_bot.choose_action(state, legal)
                 except Exception as exc:  # noqa: BLE001 - attribute any candidate crash to the candidate
                     raise CandidateBotError(f"{type(exc).__name__}: {exc}") from exc
+                if dec.fatal:
+                    # A candidate that can't start or dies must not be played by the first-legal fallback.
+                    raise CandidateBotError(dec.reason)
             else:
                 dec = bots[side_tag].choose_action(state, legal)
+                if dec.fatal:
+                    raise RuntimeError(f"baseline bot failed: {dec.reason}")  # excluded like a referee error
             if side_tag == candidate_side:
                 cand_decisions += 1
                 if dec.valid:

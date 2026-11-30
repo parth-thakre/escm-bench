@@ -43,6 +43,8 @@ class BotDecision:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     reason: str = ""
+    # The bot process could not be started or died (closed stdout): the decision is a placeholder, not a choice.
+    fatal: bool = False
 
 
 class TrainerBot(abc.ABC):
@@ -555,6 +557,7 @@ class SubprocessBot(TrainerBot):
                 parse_error=True,
                 latency_ms=(time.perf_counter() - t0) * 1000,
                 reason=f"bot spawn error: {self._spawn_error}",
+                fatal=True,
             )
 
         req_line = json.dumps({"protocol": BOT_PROTOCOL, "state": state, "legal_actions": legal_actions}, separators=(",", ":")) + "\n"
@@ -612,6 +615,7 @@ class SubprocessBot(TrainerBot):
                 parse_error=True,
                 latency_ms=elapsed_ms,
                 reason="bot process closed stdout",
+                fatal=True,
             )
 
         try:

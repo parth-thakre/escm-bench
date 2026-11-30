@@ -157,6 +157,8 @@ class ShowdownArenaRunner:
                 dec = bot.choose_action(resp["state"], legal)
             except Exception as exc:  # noqa: BLE001 - attribute any bot crash to the candidate
                 raise CandidateBotError(f"{type(exc).__name__}: {exc}") from exc
+            if dec.fatal:
+                raise CandidateBotError(dec.reason)  # can't start / died: a loss, not a first-legal fallback game
             decisions += 1
             if dec.valid:
                 valid_decisions += 1

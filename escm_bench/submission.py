@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from escm_bench.arena.bots import HeuristicSnowballBot, SubprocessBot, TrainerBot
-from escm_bench.arena.h2h import run_head_to_head
+from escm_bench.arena.h2h import _baseline_cmd_of, run_head_to_head
 from escm_bench.arena.runner import run_arena_suite
 from escm_bench.arena.scenarios import get_scenarios
 from escm_bench.audit.anti_sabotage import (
@@ -307,6 +307,7 @@ def grade_submission(
     pillar_errors: dict[str, str] = {}
 
     resolved_baseline_name = baseline_name
+    resolved_baseline_cmd = baseline_cmd
     if baseline_bot is not None:
         resolved_baseline_name = baseline_bot.name
     elif not baseline_cmd:
@@ -353,6 +354,7 @@ def grade_submission(
             else:
                 ref_bot = HeuristicSnowballBot()
             resolved_baseline_name = ref_bot.name
+            resolved_baseline_cmd = _baseline_cmd_of(ref_bot, baseline_cmd if baseline_bot is None else None)
             # Per-battle errors are isolated inside run_head_to_head; this catches setup failures so
             # one broken pillar scores 0 instead of aborting the others.
             try:
@@ -503,7 +505,7 @@ def grade_submission(
     # Secret per-run H2H seeds are comparable samples; a fixed override replays specific games.
     h2h_seed_tag = "h2hseed:secret" if h2h_base_seed is None else f"h2hseed:{int(h2h_base_seed)}"
     scen_hash = hashlib.sha256(json.dumps(scens, sort_keys=True).encode("utf-8")).hexdigest()[:8]
-    base_hash = hashlib.sha256(f"{resolved_baseline_name}|{baseline_cmd or 'builtin'}".encode("utf-8")).hexdigest()[:6]
+    base_hash = hashlib.sha256(f"{resolved_baseline_name}|{resolved_baseline_cmd or 'builtin'}".encode("utf-8")).hexdigest()[:6]
     iso_tag = f"docker-c{docker_cpus}" if (oracle_card and oracle_card.summary.get("isolated")) else "host-unisolated"
     elig_tag = f"{'rust' if require_rust_binary else 'nonrust'}-{'rep' if not allow_missing_report else 'norep'}"
     suite_key = (

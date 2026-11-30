@@ -89,7 +89,8 @@ def _cmd_h2h(args: argparse.Namespace) -> int:
     elif args.candidate_bot == "heuristic":
         cand = HeuristicSnowballBot()
     elif args.candidate_bot == "random":
-        cand = RandomBot(seed=args.seed if args.seed is not None else 0)
+        # Fixed seed: the candidate must play the same on a replay (--seed N) as in the run being replayed.
+        cand = RandomBot(seed=0)
     else:
         cand = FirstLegalBot()
 
