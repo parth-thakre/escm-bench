@@ -472,6 +472,14 @@ class MockAzaharServer:
                             # Like the real hook, ignore an answer whose nonce doesn't match and keep the live
                             # request posted, so a late answer can't clear req_ready for the request after it.
                             struct.pack_into("<II", reg.buf, MAILBOX_OFF + 4, 1, 0)
+                elif (
+                    not self._pub_latched
+                    and self.req_seq != 0
+                    and mb_now["req_ready"] == 0
+                    and mb_now["resp_seq"] != self.req_seq
+                ):
+                    # Same for a stale answer that clears req_ready in a separate write (either flag order).
+                    struct.pack_into("<II", reg.buf, MAILBOX_OFF + 4, 1, 0)
                 return struct.pack("<4I", RPC_VERSION, req_id, req_type, 0)
 
             return struct.pack("<4I", ver, req_id, req_type, 0)

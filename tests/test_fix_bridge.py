@@ -316,3 +316,29 @@ def test_bridge_exiting_on_its_own_fails_sigterm_check(tmp_path: Path) -> None:
     assert sc_ok.summary["exited_before_sigterm"] is False
     assert sc_ok.summary["clean_uninstall"] is True
     assert sc_ok.summary["bridge_pass"] is True
+
+
+def test_stale_answer_clearing_req_ready_separately_keeps_request_posted() -> None:
+    """Council round 2 (Opus N6): a stale answer that writes resp_ready=1 and req_ready=0 in separate writes (in
+    either order) must not leave the live request cleared."""
+    for order in ("resp_first", "req_first"):
+        srv = MockAzaharServer(seed=99)
+        try:
+            _attach(srv)
+            mb = BATTLE_CRO_BASE + MAILBOX_OFF
+            _write(srv, mb, struct.pack("<6I", 0x4D435345, 0, 0, 0, 0, 0))
+            srv.post_turn_request()
+            seq_n = srv.req_seq
+            srv.post_turn_request()
+            _write(srv, mb + 0x10, struct.pack("<II", 1, seq_n))
+            if order == "resp_first":
+                _write(srv, mb + 0x08, struct.pack("<I", 1))
+                _write(srv, mb + 0x04, struct.pack("<I", 0))
+            else:
+                _write(srv, mb + 0x04, struct.pack("<I", 0))
+                _write(srv, mb + 0x08, struct.pack("<I", 1))
+            m = srv.read_mailbox()
+            assert (m["req_ready"], m["resp_ready"]) == (1, 0), (order, m)
+            assert srv.consume_pub_snapshot() is None
+        finally:
+            srv.stop()
