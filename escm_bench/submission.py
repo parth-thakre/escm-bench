@@ -506,7 +506,22 @@ def grade_submission(
     h2h_seed_tag = "h2hseed:secret" if h2h_base_seed is None else f"h2hseed:{int(h2h_base_seed)}"
     scen_hash = hashlib.sha256(json.dumps(scens, sort_keys=True).encode("utf-8")).hexdigest()[:8]
     base_hash = hashlib.sha256(f"{resolved_baseline_name}|{resolved_baseline_cmd or 'builtin'}".encode("utf-8")).hexdigest()[:6]
-    iso_tag = f"docker-c{docker_cpus}" if (oracle_card and oracle_card.summary.get("isolated")) else "host-unisolated"
+    engine_isolated = bool(oracle_card.summary.get("isolated")) if oracle_card else False
+    # Candidate bots (H2H/arena) and bridge currently run as host subprocesses; only the engine
+    # oracle runs inside the read-only grading container. Report isolation honestly per pillar.
+    pillar_isolation: dict[str, bool | None] = {
+        "engine": engine_isolated if oracle_card is not None else None,
+        "bot": False if (h2h_card is not None or arena_card is not None or bot_cmd) else None,
+        "bridge": False if (bridge_card is not None or bridge_cmd) else None,
+    }
+    executed_iso = [v for v in pillar_isolation.values() if v is not None]
+    all_isolated = bool(executed_iso) and all(executed_iso)
+    if all_isolated:
+        iso_tag = f"docker-c{docker_cpus}"
+    elif engine_isolated:
+        iso_tag = f"engine-docker-c{docker_cpus}+host-unisolated"
+    else:
+        iso_tag = "host-unisolated"
     elig_tag = f"{'rust' if require_rust_binary else 'nonrust'}-{'rep' if not allow_missing_report else 'norep'}"
     suite_key = (
         f"full-build | sc:{len(scens)}-{scen_hash} | vs:{resolved_baseline_name}({base_hash}) | "
@@ -525,7 +540,9 @@ def grade_submission(
         "oracle_exact_pct": exact_pct,
         "oracle_perfect_parity": perfect_parity,
         "gated_steps_per_sec": gated_sps,
-        "isolated": bool(oracle_card.summary.get("isolated")) if oracle_card else False,
+        "isolated": all_isolated,
+        "engine_isolated": engine_isolated,
+        "pillar_isolation": pillar_isolation,
         # Pillar B
         "nn_pts": round(nn_pts, 2),
         "nn_weights_verified": nn_verified,

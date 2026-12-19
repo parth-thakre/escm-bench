@@ -21,7 +21,7 @@ In our December 2026 head-to-head from-scratch run (2-pillar brief: exact Gen 7 
 | **Held-Out AI Arena — Win % (2,000 battles)** | 31.5% (`630/2000`) | **34.0%** (`679/2000`) | `greedy` 27.6% · `PPO` 25.9% · `mc32`† 60.5% |
 | **Held-Out AI Arena — Weighted Deaths / Reward** | 3.81 / 24.5 | **4.02 / 26.1** | `greedy` 3.60 / 22.6 · `mc32`† 5.50 / — |
 | **Bot Latency (mean / max) · Illegal / Div** | 476 ms / 511 ms · **2 / 0** | **3.4 ms / 35 ms** · 11 / 3 | `greedy` — · 0 / 0 |
-| **Active Time · Tokens · Est. API Cost**‡ | 3h 08m · 364M · ~$169 | **34 min · 58.2M · ~$36** | ~1 day (human + AI) |
+| **Active Time · Tokens · Est. API Cost**‡ | 3h 08m · ~365.6M · ~$169 | **34 min · 58.2M · ~$36** | ~1 day (human + AI) |
 | **Integrity Audit (tool calls scanned)** | **CLEAN** (`1,420` calls, `0` hits) | **CLEAN** (`496` calls, `0` hits) | Reference |
 
 > \* **Throughput caveat:** Astra runs a pure-C++20 loop with a smaller custom observation, Opus runs a pure-Rust USUM RL loop (2,167-float observation), and `escm` includes PyO3/NumPy `VecEnv` overhead.  

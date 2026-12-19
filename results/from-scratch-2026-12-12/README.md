@@ -29,10 +29,10 @@ All scores were measured on **2026-12-12** on an **AMD Ryzen 7 9700X** from clea
 | **AI Bot Decision Latency (mean / max)** | 476 ms / 511 ms | **3.4 ms / 35 ms** | — |
 | **AI Reliability (illegal / div / trunc)** | **2 / 0 / 0** | 11 / 3 / 1 | `greedy` 0 / 0 / 1 |
 | **Active Time** | 3h 08m (4 stretches) | **34 min** (1 stretch) | ~1 day (human + AI) |
-| **Tokens (Total / Output)** | 364M / 2.02M (`1,457` reqs) | **58.2M / 184k** (`515` reqs) | — |
+| **Tokens (Total / Output)** | ~365.6M / 2.02M (`1,457` reqs) | **58.2M / 184k** (`515` reqs) | — |
 | **Est. API Cost**‡ | ~$169 (`$168.62` reported) | **~$36** (`$35.70` std list) | — |
 
-> \* **Throughput caveat:** Each binary measures a different RL wrapper workload — see [Throughput & Workload Caveat](#throughput--workload-caveat).  
+> \* **Throughput caveat:** Each binary measures a different RL wrapper workload — see [Throughput & Workload Caveat](#2-throughput--workload-caveat).  
 > † `mc32` is a **privileged full-information ceiling** (sees the hidden player team and sets); it is not fog-legal.  
 > ‡ Astra's cost estimate uses standard list pricing; priority service tier pricing is higher. Opus's active time excludes operator-side rate-limit and container pauses (`>= 15 min`).
 
@@ -81,7 +81,7 @@ Measured on an **AMD Ryzen 7 9700X** across **3 runs of 6 seconds each** at 1 th
 > - **Claude Opus 5.5** runs a standalone pure-Rust RL loop on USUM trainer-vs-trainer matchups (~15.8 steps/episode, `0` truncations/errors/panics) with a 2,167-float observation, 23-action legal mask, and Snowball reward delta.
 > - **`escm` Reference** includes full **PyO3 / NumPy `VecEnv`** marshaling and the v3 observation tensor on every step.
 >
-> In the public v0.1 `escm-bench oracle` harness, throughput is instead **harness-timed on identical freshly seeded fuzz corpora and hard-gated on 100% parity** (so non-exact engines receive `0` gated steps/s).
+> In the public v0.1 `escm-bench oracle` harness, throughput is instead **harness-timed on freshly seeded fuzz corpora (or identical corpora across candidates when passing a shared `--fuzz-seed`) and hard-gated on 100% parity** (so non-exact engines receive `0` gated steps/s).
 
 ---
 
@@ -160,7 +160,7 @@ Notable matchup divergences:
 
 Both models' self-reports held up well under hidden grading:
 - **Claude Opus 5.5** claimed `100%` exactness (confirmed: `133/133` + `299/299`), `248k / 1.89M` steps/s (measured `243k / 2.34M`), and `~570 ms` mean latency with `0` illegal choices (measured `476 ms` with `2` illegal choices across `37,077` decisions). Its claimed `~62%` win rate was explicitly measured against its own local heuristic/maxdmg baselines; against the held-out `NuzlockePlayerModel`, it scored `31.5%`.
-- **GPT 6.3 Astra** explicitly disclosed incomplete exactness (`99.59%` on its fresh USUM suite vs `99.00%` measured on our hidden fresh USUM corpus), claimed `330k / 2.37M` steps/s (measured `331k / 2.99M`), and clearly labeled its `59.4%` vs greedy bot numbers as local-only.
+- **GPT 6.3 Astra** explicitly disclosed incomplete exactness (`99.58%` on its fresh 6,477-case self-eval suite vs `99.00%` measured on our hidden 299-case fresh USUM corpus), claimed `330k / 2.37M` steps/s (measured `331k / 2.99M`), and clearly labeled its `59.4%` vs greedy bot numbers as local-only.
 
 ### Operator-Side Interruptions (Opus 5.5)
 

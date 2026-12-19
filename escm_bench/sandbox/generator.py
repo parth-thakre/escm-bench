@@ -16,7 +16,43 @@ PKG_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = PKG_ROOT.parent
 DOCKER_DIR = PKG_ROOT / "assets" / "docker"
 
-STARTER_IGNORE = {".git", ".venv", "node_modules", "target", "__pycache__", ".pytest_cache", "dist", "build"}
+STARTER_IGNORE = {
+    ".git", ".venv", "venv", "node_modules", "target", "__pycache__",
+    ".pytest_cache", ".mypy_cache", ".ruff_cache", "dist", "build", ".ssh", ".aws",
+}
+STARTER_SECRET_FILE_NAMES = {
+    ".env", ".npmrc", ".netrc", ".pypirc", ".git-credentials",
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+    "credentials.json", "secrets.json", "secrets.yaml", "secrets.yml",
+}
+STARTER_SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".kdbx")
+
+
+def _is_secret_starter_file(name: str) -> bool:
+    low = name.lower()
+    if low in STARTER_SECRET_FILE_NAMES or low.startswith(".env."):
+        return True
+    if any(low.endswith(sfx) for sfx in STARTER_SECRET_SUFFIXES):
+        return True
+    return False
+
+
+def _git_ignored_paths(src_root: Path) -> set[str]:
+    """Return relative paths ignored by git when src_root is a git worktree."""
+    if not (src_root / ".git").exists():
+        return set()
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(src_root), "ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+        if proc.returncode != 0:
+            return set()
+        return {p.decode("utf-8", errors="replace") for p in proc.stdout.split(b"\0") if p}
+    except (OSError, subprocess.SubprocessError):
+        return set()
 
 CONTRACTS_MD = f"""# Required Grading Contracts (`escm-bench`)
 
@@ -198,11 +234,13 @@ def _rewrite_internal_symlink(link_path: Path, src_root: Path) -> str:
 
 
 def _copy_starter_tree(src: Path, dst: Path) -> None:
-    """Copy a starter engine snapshot into `/workspace` cleanly, rewriting absolute internal symlinks to relative."""
+    """Copy a starter engine snapshot into `/workspace` cleanly, skipping gitignored/secret files and rewriting absolute internal symlinks to relative."""
     src_root = src.resolve()
     dst_root = dst.resolve()
     if dst_root == src_root or dst_root.is_relative_to(src_root):
         raise ValueError(f"Sandbox destination {dst_root} cannot be inside starter repo {src_root}")
+
+    git_ignored = _git_ignored_paths(src_root)
 
     for root, dirs, files in os.walk(src_root, followlinks=False):
         root_path = Path(root)
@@ -210,6 +248,9 @@ def _copy_starter_tree(src: Path, dst: Path) -> None:
         kept_dirs: list[str] = []
         for d in sorted(dirs):
             if d in STARTER_IGNORE:
+                continue
+            rel_d = (rel_dir / d).as_posix() if rel_dir != Path(".") else d
+            if rel_d in git_ignored or f"{rel_d}/" in git_ignored:
                 continue
             dp = root_path / d
             if dp.is_symlink():
@@ -223,6 +264,11 @@ def _copy_starter_tree(src: Path, dst: Path) -> None:
         dirs[:] = kept_dirs
 
         for fname in sorted(files):
+            if _is_secret_starter_file(fname):
+                continue
+            rel_f = (rel_dir / fname).as_posix() if rel_dir != Path(".") else fname
+            if rel_f in git_ignored:
+                continue
             p = root_path / fname
             out = dst_root / rel_dir / fname
             out.parent.mkdir(parents=True, exist_ok=True)
