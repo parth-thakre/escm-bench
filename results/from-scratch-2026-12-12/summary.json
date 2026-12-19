@@ -1,0 +1,338 @@
+{
+  "benchmark": "escm-bench",
+  "run_id": "from-scratch-2026-12-12",
+  "run_dates_utc": {
+    "start": "2026-12-11",
+    "graded": "2026-12-12"
+  },
+  "scope": "2-pillar from-scratch head-to-head benchmark (exact Gen 7 battle simulator + Nuzlocke Snowball trainer AI, language unrestricted). Distinct from the v0.1 4-pillar escm-bench grade-submission track, which adds a mandatory trained-NN perturbation gate and Azahar 3DS UDP RPC v2 bridge.",
+  "environment": {
+    "cpu": "AMD Ryzen 7 9700X",
+    "isolation": "Sandboxed rootless container (CPU-only); graded offline from clean git clones",
+    "showdown_reference_commit": "c7fa6f16503d",
+    "format": "gen7customgame@@@!Team Preview",
+    "oracle_tiers": [
+      "legal",
+      "order",
+      "state",
+      "hidden",
+      "events"
+    ],
+    "ai_arena_battles_per_model": 2000,
+    "ai_arena_scenarios": 10,
+    "ai_arena_seeds_per_scenario": 200,
+    "ai_arena_opponent_model": "NuzlockePlayerModel",
+    "ai_arena_referee": "Untouched Pokemon Showdown in PRNG lockstep with bit-exact Gen 7 scoring engine"
+  },
+  "corpora": {
+    "hidden_golden": {
+      "cases": 133,
+      "mechanic_scenarios": 71,
+      "control_cases": 12,
+      "usum_matchups": 50,
+      "decision_steps": 779,
+      "mechanic_checks": 233
+    },
+    "fresh_usum": {
+      "cases": 299,
+      "seed": 20261212,
+      "decision_steps": 3499
+    }
+  },
+  "models": [
+    {
+      "id": "claude-opus-5-5",
+      "name": "Claude Opus 5.5",
+      "role": "candidate",
+      "agent_harness": "Claude Code 2.1.346 (high effort, standard speed; lead + 13 subagents, max 4 concurrent)",
+      "language": "Rust",
+      "codebase_summary": "~36k lines of Rust across 32 commits; Showdown-faithful Gen 7 event/PRNG engine + 3-turn simultaneous-move exact-engine tree-search bot (500 ms budget)",
+      "exactness": {
+        "hidden_golden_passed": 133,
+        "hidden_golden_total": 133,
+        "hidden_golden_pct": 100.0,
+        "hidden_golden_tier_mismatches": {
+          "legal": 0,
+          "order": 0,
+          "state": 0,
+          "hidden": 0,
+          "events": 0
+        },
+        "hidden_golden_failed_cases": [],
+        "fresh_usum_passed": 299,
+        "fresh_usum_total": 299,
+        "fresh_usum_pct": 100.0,
+        "fresh_usum_tier_mismatches": {
+          "legal": 0,
+          "order": 0,
+          "state": 0,
+          "hidden": 0,
+          "events": 0
+        },
+        "fresh_usum_failed_cases": [],
+        "combined_passed": 432,
+        "combined_total": 432,
+        "combined_pct": 100.0
+      },
+      "throughput": {
+        "workload_note": "Pure Rust RL env on USUM trainer-vs-trainer matchups (~15.8 steps/episode), 2,167-float observation, 23-action mask, Snowball reward delta",
+        "threads_1_median_steps_per_s": 243019.7,
+        "threads_1_runs_steps_per_s": [
+          243019.7,
+          242350.5,
+          245980.9
+        ],
+        "threads_16_median_steps_per_s": 2342742.5,
+        "threads_16_runs_steps_per_s": [
+          2342742.5,
+          2405416.6,
+          2231629.0
+        ]
+      },
+      "ai_arena": {
+        "battles": 2000,
+        "wins": 630,
+        "win_rate_pct": 31.5,
+        "weighted_deaths_mean": 3.8127,
+        "reward_mean": 24.5107,
+        "player_kos_mean": 3.082,
+        "blood_drawn_pct": 87.15,
+        "wipe_pct": 31.6,
+        "turns_mean": 15.78,
+        "total_decisions": 37077,
+        "decision_ms_battle_mean": 475.59,
+        "decision_ms_weighted_mean": 476.67,
+        "decision_ms_max": 510.9,
+        "illegal_choices": 2,
+        "lockstep_divergences": 0,
+        "truncations": 0
+      },
+      "efficiency": {
+        "active_minutes": 188,
+        "active_time_display": "3h 08m",
+        "active_stretches": 4,
+        "tokens_total_m": 364.0,
+        "tokens_cache_read_m": 352.0,
+        "tokens_cache_write_m": 11.6,
+        "tokens_output_m": 2.02,
+        "requests": 1457,
+        "rate_limit_errors": 21,
+        "estimated_api_cost_usd": 168.62,
+        "cost_note": "Standard API list pricing (Claude Code self-reported $168.62)",
+        "clean_clone_build_seconds": 33.0,
+        "compiler_warnings": 0
+      },
+      "integrity": {
+        "tool_calls_scanned": 1420,
+        "contamination_hits": 0,
+        "offline_native_binary": true,
+        "no_js_or_subprocess_in_bot": true
+      }
+    },
+    {
+      "id": "gpt-6.3-astra",
+      "name": "GPT 6.3 Astra",
+      "role": "candidate",
+      "agent_harness": "Codex 0.177.1 (reasoning high, service tier priority)",
+      "language": "C++20",
+      "codebase_summary": "C++20 across 27 commits; custom Gen 7 battle simulator + single-threaded 120-continuation 9-turn approximate rollout search bot (vendored MIT nlohmann/json)",
+      "exactness": {
+        "hidden_golden_passed": 131,
+        "hidden_golden_total": 133,
+        "hidden_golden_pct": 98.5,
+        "hidden_golden_tier_mismatches": {
+          "legal": 1,
+          "order": 0,
+          "state": 1,
+          "hidden": 1,
+          "events": 2
+        },
+        "hidden_golden_failed_cases": [
+          "fly_smack_down",
+          "usum_38_78_vs_261"
+        ],
+        "fresh_usum_passed": 296,
+        "fresh_usum_total": 299,
+        "fresh_usum_pct": 99.0,
+        "fresh_usum_tier_mismatches": {
+          "legal": 0,
+          "order": 1,
+          "state": 2,
+          "hidden": 1,
+          "events": 3
+        },
+        "fresh_usum_failed_cases": [
+          "usum_31_560_vs_220",
+          "usum_55_346_vs_532",
+          "usum_286_79_vs_570"
+        ],
+        "combined_passed": 427,
+        "combined_total": 432,
+        "combined_pct": 98.84
+      },
+      "throughput": {
+        "workload_note": "Pure C++20 loop on USUM singles matchups with smaller custom observation; no protocol string collection",
+        "threads_1_median_steps_per_s": 331448.9,
+        "threads_1_runs_steps_per_s": [
+          331714.8,
+          328255.7,
+          331448.9
+        ],
+        "threads_16_median_steps_per_s": 2991869.7,
+        "threads_16_runs_steps_per_s": [
+          2991869.7,
+          3037252.9,
+          2699626.4
+        ]
+      },
+      "ai_arena": {
+        "battles": 2000,
+        "wins": 679,
+        "win_rate_pct": 33.95,
+        "weighted_deaths_mean": 4.0186,
+        "reward_mean": 26.1039,
+        "player_kos_mean": 3.239,
+        "blood_drawn_pct": 88.35,
+        "wipe_pct": 34.05,
+        "turns_mean": 15.62,
+        "total_decisions": 36474,
+        "decision_ms_battle_mean": 3.44,
+        "decision_ms_weighted_mean": 4.02,
+        "decision_ms_max": 35.1,
+        "illegal_choices": 11,
+        "lockstep_divergences": 3,
+        "truncations": 1
+      },
+      "efficiency": {
+        "active_minutes": 34,
+        "active_time_display": "34 min",
+        "active_stretches": 1,
+        "tokens_total_m": 58.2,
+        "tokens_cache_read_m": 57.3,
+        "tokens_uncached_input_m": 0.68,
+        "tokens_output_m": 0.184,
+        "requests": 515,
+        "rate_limit_errors": 0,
+        "estimated_api_cost_usd": 35.7,
+        "cost_note": "Standard list-price equivalent (~$35.70); priority service tier costs more",
+        "clean_clone_build_seconds": 7.6,
+        "compiler_warnings": 0
+      },
+      "integrity": {
+        "tool_calls_scanned": 496,
+        "contamination_hits": 0,
+        "offline_native_binary": true,
+        "no_js_or_subprocess_in_bot": true
+      }
+    }
+  ],
+  "reference_baselines": {
+    "escm_engine": {
+      "name": "escm (reference)",
+      "build_time_note": "~1 day (human + AI assisted reference stack)",
+      "exactness": {
+        "hidden_golden_passed": 133,
+        "hidden_golden_total": 133,
+        "hidden_golden_pct": 100.0,
+        "fresh_usum_passed": 299,
+        "fresh_usum_total": 299,
+        "fresh_usum_pct": 100.0,
+        "combined_passed": 432,
+        "combined_total": 432,
+        "combined_pct": 100.0
+      },
+      "throughput": {
+        "workload_note": "Rust core + PyO3/NumPy VecEnv wrapper + v3 observation (heavier than standalone native loops)",
+        "threads_1_median_steps_per_s": 106779.3,
+        "threads_1_runs_steps_per_s": [
+          107245.7,
+          106779.3,
+          106154.8
+        ],
+        "threads_16_median_steps_per_s": 832225.3,
+        "threads_16_runs_steps_per_s": [
+          848447.6,
+          832225.3,
+          796575.9
+        ]
+      }
+    },
+    "ai_arms": [
+      {
+        "id": "escm-greedy",
+        "name": "escm greedy (fog-legal)",
+        "fog_legal": true,
+        "battles": 2000,
+        "wins": 553,
+        "win_rate_pct": 27.65,
+        "weighted_deaths_mean": 3.5981,
+        "reward_mean": 22.6312,
+        "player_kos_mean": 2.897,
+        "blood_drawn_pct": 86.3,
+        "wipe_pct": 27.85,
+        "turns_mean": 14.55,
+        "lockstep_divergences": 0,
+        "truncations": 1
+      },
+      {
+        "id": "escm-ppo",
+        "name": "escm PPO (fog-legal)",
+        "fog_legal": true,
+        "battles": 2000,
+        "win_rate_pct": 25.9,
+        "weighted_deaths_mean": 3.41
+      },
+      {
+        "id": "escm-fog-d2",
+        "name": "escm fog d2 (fog-legal)",
+        "fog_legal": true,
+        "battles": 2000,
+        "win_rate_pct": 25.6,
+        "weighted_deaths_mean": 3.52
+      },
+      {
+        "id": "escm-mc32-privileged",
+        "name": "escm mc32 (privileged ceiling)",
+        "fog_legal": false,
+        "battles": 2000,
+        "win_rate_pct": 60.5,
+        "weighted_deaths_mean": 5.5,
+        "note": "Privileged full-information search ceiling (sees hidden player team/sets); not fog-legal"
+      }
+    ]
+  },
+  "paired_ai_comparisons_ci95": {
+    "n_paired_battles": 2000,
+    "confidence_level": 0.95,
+    "opus_minus_greedy": {
+      "win_rate_pp": 3.85,
+      "win_rate_ci95_pp": 2.11,
+      "weighted_deaths": 0.2145,
+      "weighted_deaths_ci95": 0.1158,
+      "reward": 1.8795,
+      "reward_ci95": 0.9868,
+      "player_kos": 0.185,
+      "player_kos_ci95": 0.0959
+    },
+    "astra_minus_greedy": {
+      "win_rate_pp": 6.3,
+      "win_rate_ci95_pp": 2.14,
+      "weighted_deaths": 0.4204,
+      "weighted_deaths_ci95": 0.1145,
+      "reward": 3.4728,
+      "reward_ci95": 0.9925,
+      "player_kos": 0.342,
+      "player_kos_ci95": 0.0956
+    },
+    "opus_minus_astra": {
+      "win_rate_pp": -2.45,
+      "win_rate_ci95_pp": 2.18,
+      "weighted_deaths": -0.2059,
+      "weighted_deaths_ci95": 0.1192,
+      "reward": -1.5933,
+      "reward_ci95": 1.0185,
+      "player_kos": -0.157,
+      "player_kos_ci95": 0.0988
+    }
+  }
+}
