@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import queue
 import shlex
 import statistics
@@ -12,16 +11,14 @@ import subprocess
 import threading
 import time
 from collections import deque
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from escm_bench.arena.bots import TrainerBot, timed_write_line
 from escm_bench.arena.scenarios import ARENA_SCENARIOS, get_scenarios
 from escm_bench.contracts import ArenaBattleResult, Scorecard
+from escm_bench.host import PKG_ROOT, new_run_id, node_env, safe_label
 
-PKG_ROOT = Path(__file__).resolve().parents[1]
-REPO_ROOT = PKG_ROOT.parent
 REFEREE_SCRIPT = PKG_ROOT / "assets" / "referee" / "showdown_arena.cjs"
 
 
@@ -43,9 +40,7 @@ def charge_failure_to_candidate(exc: BaseException) -> BaseException:
     """
     if isinstance(exc, (CandidateBotError, BaselineUnavailableError)):
         return exc
-    err = CandidateBotError(f"battle failed after the candidate saw a state (counted as a loss): {type(exc).__name__}: {exc}")
-    err.__cause__ = exc
-    return err
+    return CandidateBotError(f"battle failed after the candidate saw a state (counted as a loss): {type(exc).__name__}: {exc}")
 
 
 def _percentile(values: list[float], pct: float) -> float:
@@ -56,35 +51,19 @@ def _percentile(values: list[float], pct: float) -> float:
     return round(s[idx], 2)
 
 
-def _node_env() -> dict[str, str]:
-    env = dict(os.environ)
-    candidates: list[str] = []
-    if env.get("ESCM_BENCH_NODE_MODULES"):
-        candidates.append(env["ESCM_BENCH_NODE_MODULES"])
-    for p in (Path.cwd() / "node_modules", REPO_ROOT / "node_modules"):
-        if p.exists():
-            candidates.append(str(p))
-    if env.get("NODE_PATH"):
-        candidates.append(env["NODE_PATH"])
-    if candidates:
-        env["NODE_PATH"] = os.pathsep.join(dict.fromkeys(candidates))
-    return env
-
-
 class ShowdownArenaRunner:
     """Persistent referee worker with stderr draining and end-to-end write+read RPC timeout enforcement."""
 
     def __init__(
         self,
-        node_bin: str = "node",
         referee_cmd: str | None = None,
         rpc_timeout_sec: float = 30.0,
     ) -> None:
         self.rpc_timeout_sec = rpc_timeout_sec
-        argv = shlex.split(referee_cmd) if referee_cmd else [node_bin, str(REFEREE_SCRIPT)]
+        argv = shlex.split(referee_cmd) if referee_cmd else ["node", str(REFEREE_SCRIPT)]
         self._proc = subprocess.Popen(
             argv,
-            env=_node_env(),
+            env=node_env(),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -113,17 +92,11 @@ class ShowdownArenaRunner:
     def _rpc(self, payload: dict[str, Any]) -> dict[str, Any]:
         deadline = time.perf_counter() + self.rpc_timeout_sec
         req_line = json.dumps(payload, separators=(",", ":")) + "\n"
-        write_budget = max(0.001, deadline - time.perf_counter())
-        wrote = timed_write_line(self._proc, req_line, write_budget)
-        if not wrote:
+        if not timed_write_line(self._proc, req_line, self.rpc_timeout_sec):
             self.close()
             raise TimeoutError(f"Arena referee stdin write timed out after {self.rpc_timeout_sec}s")
-        remaining = deadline - time.perf_counter()
-        if remaining <= 0:
-            self.close()
-            raise TimeoutError(f"Arena referee timed out after {self.rpc_timeout_sec}s")
         try:
-            line = self._out_q.get(timeout=remaining)
+            line = self._out_q.get(timeout=max(0.0, deadline - time.perf_counter()))
         except queue.Empty as exc:
             self.close()
             raise TimeoutError(f"Arena referee timed out after {self.rpc_timeout_sec}s") from exc
@@ -336,48 +309,44 @@ def run_arena_suite(
 
     n = max(1, len(battles))
     total_decisions = sum(b.decisions for b in battles)
-    total_valid = sum(b.valid_decisions for b in battles)
-    total_parse_err = sum(b.parse_errors for b in battles)
-    total_illegal = sum(b.illegal_actions for b in battles)
-    total_timeouts = sum(b.timeouts for b in battles)
     all_lat = [x for b in battles for x in b.latencies_ms]
-    total_ptok = sum(b.prompt_tokens for b in battles)
-    total_ctok = sum(b.completion_tokens for b in battles)
+    referee_errors = sum(1 for e in errors if e["source"] == "referee")
 
-    suite_key = _arena_suite_key(scenarios, scenarios_file, referee_cmd, fog_of_war, player_policy, seeds_per_scenario)
+    def pct_battles(flag: str) -> float:
+        return round(100.0 * sum(1 for b in battles if getattr(b, flag)) / n, 1)
+
+    def pct_decisions(counter: str) -> float:
+        return round(100.0 * sum(getattr(b, counter) for b in battles) / max(1, total_decisions), 2)
+
     summary = {
-        "suite_key": suite_key,
+        "suite_key": _arena_suite_key(scenarios, scenarios_file, referee_cmd, fog_of_war, player_policy, seeds_per_scenario),
         "battles": len(battles),
         "scenarios": [s["id"] for s in scenarios],
         "player_policy": player_policy,
         "fog_of_war": fog_of_war,
-        "battles_attempted": len(battles) + sum(1 for e in errors if e["source"] == "referee"),
-        "errored_battles": sum(1 for e in errors if e["source"] == "referee"),
-        "candidate_fault_battles": sum(1 for e in errors if e["source"] == "candidate"),
+        "battles_attempted": len(battles) + referee_errors,
+        "errored_battles": referee_errors,
+        "candidate_fault_battles": len(errors) - referee_errors,
         "snowball_reward_mean": round(statistics.mean(b.snowball_reward for b in battles), 3) if battles else 0.0,
         "kos_per_fight": round(statistics.mean(b.player_kos for b in battles), 3) if battles else 0.0,
-        "blood_drawn_pct": round(100.0 * sum(1 for b in battles if b.blood_drawn) / n, 1),
-        "multi_ko_pct": round(100.0 * sum(1 for b in battles if b.multi_ko) / n, 1),
-        "wipe_pct": round(100.0 * sum(1 for b in battles if b.wiped) / n, 1),
-        "win_rate_pct": round(100.0 * sum(1 for b in battles if b.ai_won) / n, 1),
+        "blood_drawn_pct": pct_battles("blood_drawn"),
+        "multi_ko_pct": pct_battles("multi_ko"),
+        "wipe_pct": pct_battles("wiped"),
+        "win_rate_pct": pct_battles("ai_won"),
         "decisions": total_decisions,
-        "legality_pct": round(100.0 * total_valid / max(1, total_decisions), 2),
-        "parse_error_pct": round(100.0 * total_parse_err / max(1, total_decisions), 2),
-        "illegal_action_pct": round(100.0 * total_illegal / max(1, total_decisions), 2),
-        "timeout_pct": round(100.0 * total_timeouts / max(1, total_decisions), 2),
+        "legality_pct": pct_decisions("valid_decisions"),
+        "parse_error_pct": pct_decisions("parse_errors"),
+        "illegal_action_pct": pct_decisions("illegal_actions"),
+        "timeout_pct": pct_decisions("timeouts"),
         "latency_p50_ms": _percentile(all_lat, 50),
         "latency_p95_ms": _percentile(all_lat, 95),
-        "prompt_tokens_total": total_ptok,
-        "completion_tokens_total": total_ctok,
+        "prompt_tokens_total": sum(b.prompt_tokens for b in battles),
+        "completion_tokens_total": sum(b.completion_tokens for b in battles),
     }
 
-    safe_model = bot.name.replace("/", "_").replace(":", "_").replace(" ", "_")
     fog_tag = "fog" if fog_of_war else "nofog"
-    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    nonce = hashlib.sha256(f"{time.time_ns()}-{safe_model}-{suite_key}".encode("utf-8")).hexdigest()[:6]
-    rid = run_id or f"{track}_{safe_model}_{fog_tag}_{player_policy}_{base_seed}_{ts}_{nonce}"
     return Scorecard(
-        run_id=rid,
+        run_id=run_id or new_run_id(f"{track}_{safe_label(bot.name)}_{fog_tag}_{player_policy}_{base_seed}"),
         track=track,
         model=bot.name,
         mode=bot.mode,

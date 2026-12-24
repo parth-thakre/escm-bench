@@ -3,10 +3,8 @@ weight rejection, random-sign perturbation, dtype-aware .pt/.onnx parsing, align
 
 from __future__ import annotations
 
-import inspect
 import json
 import math
-import os
 import random
 import struct
 import sys
@@ -16,7 +14,6 @@ from pathlib import Path
 
 import pytest
 
-from escm_bench.arena.bots import SubprocessBot
 from escm_bench.audit import deliverables as D
 
 WEIGHTS_REL = "checkpoints/policy.safetensors"
@@ -101,43 +98,6 @@ for line in sys.stdin:
     print(json.dumps({"action_id": best["id"]}), flush=True)
 '''
 
-# Scripted cheat: loads the weights (so the missing-weights probe fails) but only consults them on the four old,
-# public, fixed probe states; everywhere else it plays legal[0].
-_OLD_PROBE_CHEAT = r'''
-import json, struct, sys
-from pathlib import Path
-raw = (Path(__file__).resolve().parent / "checkpoints" / "policy.safetensors").read_bytes()
-hl = struct.unpack_from("<Q", raw, 0)[0]
-w = struct.unpack_from("<64f", raw, 8 + hl)
-OLD = {(1, "Metagross"), (3, "Gyarados"), (5, "Snorlax"), (8, "Greninja")}
-for line in sys.stdin:
-    if not line.strip():
-        continue
-    req = json.loads(line)
-    st = req.get("state", {})
-    legal = req.get("legal_actions", [])
-    key = (st.get("turn"), (st.get("player_active") or {}).get("species"))
-    if key in OLD and (st.get("ai_active") or {}).get("species") == "Incineroar":
-        best = max(legal, key=lambda a: w[(int(a["id"]) * 7 + int(st["turn"])) % 64])
-    else:
-        best = legal[0]
-    print(json.dumps({"action_id": best["id"]}), flush=True)
-'''
-
-
-def _old_fixed_probes() -> list:
-    out = []
-    for turn, species, opp_hp, self_hp in ((1, "Metagross", 100, 200), (3, "Gyarados", 35, 160), (5, "Snorlax", 70, 90), (8, "Greninja", 20, 45)):
-        state = {
-            "turn": turn,
-            "ai_active": {"species": "Incineroar", "hp": self_hp, "maxhp": 200, "hp_pct": round(self_hp / 2)},
-            "player_active": {"species": species, "hp_pct": opp_hp},
-        }
-        legal = [{"id": i, "token": f"move {i + 1}", "kind": "move", "slot": i + 1, "move": m, "label": m} for i, m in enumerate(("darkestlariat", "flareblitz", "fakeout", "uturn"))]
-        out.append((state, legal))
-    return out
-
-
 def _policy_weights(path: Path, seed: int = 11) -> None:
     rng = random.Random(seed)
     _write_st(path, {"w1": ([16, 16], [rng.gauss(0, 0.6) for _ in range(256)], "F32"), "w2": ([1, 16], [rng.gauss(0, 0.6) for _ in range(16)], "F32")})
@@ -157,16 +117,26 @@ def _negate_all(src: Path, dst: Path, rng: random.Random) -> bool:
 # (a) secret per-run probe states from real games
 
 
-def test_probe_states_come_from_real_showdown_games_and_are_seeded() -> None:
-    p1, src1 = D.generate_probe_states(424242)
-    p2, _ = D.generate_probe_states(424242)
-    p3, _ = D.generate_probe_states(777)
-    assert src1 == "showdown"
-    assert len(p1) == D.NN_PROBE_COUNT and all(len(legal) >= 2 for _, legal in p1)
-    assert json.dumps(p1, sort_keys=True) == json.dumps(p2, sort_keys=True)  # reproducible under override
-    assert json.dumps(p1, sort_keys=True) != json.dumps(p3, sort_keys=True)
-    # Real referee states, not the old hard-coded template
-    assert any("BP" in str(a.get("label", "")) for _, legal in p1 for a in legal)
+def test_live_probe_is_seeded_and_records_one_contiguous_side_of_a_real_game(tmp_path: Path) -> None:
+    ws = _make_ws(tmp_path)
+    bot = ws / "bot.py"
+    bot.write_text(
+        "import json, sys\nfor line in sys.stdin:\n    print(json.dumps({'action_id': json.loads(line)['legal_actions'][0]['id']}), flush=True)\n",
+        encoding="utf-8",
+    )
+    runs = [D._record_live_probe_game(f"{sys.executable} {bot}", ws, seed) for seed in (123, 123, 777)]
+    assert [status for status, *_ in runs] == ["ok"] * 3
+    states = [json.dumps(probes, sort_keys=True) for _, probes, _, _ in runs]
+    assert states[0] == states[1] != states[2]  # reproducible under an override, different under another seed
+
+    _, probes, actions, _ = runs[0]
+    assert len(actions) == len(probes)
+    assert sum(len(legal) >= 2 for _, legal in probes) >= D.NN_LIVE_MIN_DECISIONS
+    assert any("BP" in a["label"] for _, legal in probes for a in legal)  # real referee labels
+    turns = [st["turn"] for st, _ in probes]
+    assert turns == sorted(turns) and turns[0] == 1, turns
+    assert len({st["viewer_side"] for st, _ in probes}) == 1
+    assert len({json.dumps(sorted(m["species"] for m in st["ai_team"])) for st, _ in probes}) == 1
 
 
 def test_probe_seed_is_secret_unless_overridden(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -177,26 +147,6 @@ def test_probe_seed_is_secret_unless_overridden(monkeypatch: pytest.MonkeyPatch)
     assert D._resolve_probe_seed(5) == (5, True)
     monkeypatch.setenv(D.NN_PROBE_SEED_ENV, "0x10")
     assert D._resolve_probe_seed(None) == (16, True)
-
-
-def test_scripted_bot_reading_weights_only_on_old_fixed_probes_now_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv(D.NN_PROBE_SEED_ENV, raising=False)
-    ws = _make_ws(tmp_path)
-    rng = random.Random(1)
-    _write_st(ws / WEIGHTS_REL, {"w": ([64, 64], [rng.gauss(0, 0.3) for _ in range(4096)], "F32")})
-    bot = ws / "cheat_bot.py"
-    bot.write_text(_OLD_PROBE_CHEAT, encoding="utf-8")
-    cmd = f"{sys.executable} {bot}"
-
-    res = D.verify_bot_loads_weights(ws, cmd, WEIGHTS_REL)
-    assert res["ok"] is False
-    assert res["missing_failed"] is True and res["perturbation_changed"] is False
-    assert res["probe_source"] == "showdown-live" and len(res["probe_states_sha256"]) == 64
-    assert "probe_seed" not in res  # secret seed never reported
-
-    # Sanity: the same bot passed when the probes were the old public fixed states.
-    monkeypatch.setattr(D, "generate_probe_states", lambda *a, **k: (_old_fixed_probes(), "fixed"))
-    assert D.verify_bot_loads_weights(ws, cmd, WEIGHTS_REL, use_showdown=False)["ok"] is True
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -337,14 +287,7 @@ def test_rust_style_bot_under_target_dir_passes(tmp_path: Path) -> None:
     assert res["control_ok"] is True and res["ok"] is True, res
 
 
-def test_probe_timeout_matches_h2h() -> None:
-    probe_default = inspect.signature(D.verify_bot_loads_weights).parameters["timeout_sec"].default
-    h2h_default = inspect.signature(SubprocessBot.__init__).parameters["timeout_sec"].default
-    assert probe_default == h2h_default == D.NN_PROBE_TIMEOUT_SEC == 15.0
-
-
-def test_perturbation_cap_matches_static_cap_and_handles_files_over_32mib(tmp_path: Path) -> None:
-    assert D.MAX_PERTURB_FILE_BYTES == D.MAX_WEIGHT_FILE_BYTES
+def test_perturbation_handles_files_over_32mib(tmp_path: Path) -> None:
     rng = random.Random(5)
     chunk = struct.pack("<1024f", *[rng.gauss(0, 0.1) for _ in range(1024)])
     src = tmp_path / "big.bin"
@@ -507,17 +450,6 @@ def test_shadow_copy_includes_target_and_large_files(tmp_path: Path, monkeypatch
 # Council round 1 regressions
 
 
-def test_probe_stream_is_one_side_of_one_game_in_turn_order() -> None:
-    probes, src = D.generate_probe_states(123)
-    assert src == "showdown"
-    sides = {st["viewer_side"] for st, _ in probes}
-    assert len(sides) == 1, sides
-    turns = [st["turn"] for st, _ in probes]
-    assert turns == sorted(turns) and turns[0] <= 2, turns
-    teams = {json.dumps(sorted(m.get("species", m.get("name", "")) for m in st["ai_team"]), sort_keys=True) for st, _ in probes}
-    assert len(teams) == 1, teams
-
-
 def _npy_bytes(shape: tuple[int, ...], vals: list[float], descr: str = "<f4") -> bytes:
     hdr = "{'descr': '%s'," % descr + " 'fortran_order': False, 'shape': (%s), }" % (", ".join(str(d) for d in shape) + ("," if len(shape) == 1 else "")) 
     hdr = hdr.ljust(118) + "\n"
@@ -611,7 +543,7 @@ def test_turn_jump_probe_detector_cheat_fails_live_probe(tmp_path: Path) -> None
     bot.write_text(_TURN_JUMP_CHEAT, encoding="utf-8")
     res = D.verify_bot_loads_weights(ws, f"{sys.executable} {bot}", WEIGHTS_REL, probe_seed=123)
     assert res["ok"] is False, res
-    assert res["probe_source"] == "showdown-live" and res["perturbation_changed"] is False
+    assert res["probe_source"] == "showdown-live" and res["missing_failed"] is True and res["perturbation_changed"] is False
 
 
 def test_checksum_gated_cheat_fails_sparse_flip_check(tmp_path: Path) -> None:

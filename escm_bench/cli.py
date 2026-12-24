@@ -8,16 +8,6 @@ import re
 import sys
 from pathlib import Path
 
-_SAFE_RUN_ID_RE = re.compile(r"\A[A-Za-z0-9._-]{1,128}\Z")
-
-
-def _validate_run_id(run_id: str | None) -> str | None:
-    if run_id is None:
-        return None
-    if run_id in (".", "..") or not _SAFE_RUN_ID_RE.fullmatch(run_id):
-        raise ValueError(f"Invalid --run-id {run_id!r}; only [A-Za-z0-9._-] filename characters are allowed.")
-    return run_id
-
 from escm_bench.arena.bots import (
     FirstLegalBot,
     HeuristicSnowballBot,
@@ -31,23 +21,34 @@ from escm_bench.arena.runner import run_arena_suite
 from escm_bench.arena.scenarios import ARENA_SCENARIOS
 from escm_bench.audit.anti_sabotage import run_full_audit
 from escm_bench.bridge.grader import grade_bridge
+from escm_bench.contracts import Scorecard
 from escm_bench.leaderboard.report import load_scorecards, render_dark_html, render_markdown
 from escm_bench.oracle.diff_oracle import grade_engine
 from escm_bench.sandbox.generator import TRACK_PROMPTS, init_sandbox
 from escm_bench.submission import grade_submission
 
 
+_SAFE_RUN_ID_RE = re.compile(r"\A[A-Za-z0-9._-]{1,128}\Z")
+
+
+def _validate_run_id(run_id: str | None) -> str | None:
+    if run_id is not None and (run_id in (".", "..") or not _SAFE_RUN_ID_RE.fullmatch(run_id)):
+        raise ValueError(f"Invalid --run-id {run_id!r}; only [A-Za-z0-9._-] filename characters are allowed.")
+    return run_id
+
+
 def _default_results_dir() -> str:
     return str(Path.cwd() / "results")
 
 
-def _save_scorecard(card: dict, results_dir: Path) -> Path:
-    results_dir.mkdir(parents=True, exist_ok=True)
-    rid = _validate_run_id(str(card["run_id"]))
-    assert rid is not None
-    out = results_dir / f"{rid}.json"
-    out.write_text(json.dumps(card, indent=2) + "\n", encoding="utf-8")
-    return out
+def _save_scorecard(sc: Scorecard, results_dir: str, kind: str = "") -> None:
+    """Print the summary and persist the scorecard as `<results_dir>/<run_id>.json`."""
+    _validate_run_id(sc.run_id)
+    out = Path(results_dir) / f"{sc.run_id}.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(sc.to_dict(), indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(sc.summary, indent=2))
+    print(f"Saved {kind}scorecard: {out}")
 
 
 def _cmd_grade_submission(args: argparse.Namespace) -> int:
@@ -76,9 +77,7 @@ def _cmd_grade_submission(args: argparse.Namespace) -> int:
         allow_host_exec=args.unsafe_host_exec,
         run_id=_validate_run_id(args.run_id),
     )
-    out = _save_scorecard(sc.to_dict(), Path(args.results_dir))
-    print(json.dumps(sc.summary, indent=2))
-    print(f"Saved full-build scorecard: {out}")
+    _save_scorecard(sc, args.results_dir, "full-build ")
     return 0 if sc.summary["verdict"] == "CLEAN" else 1
 
 
@@ -119,9 +118,7 @@ def _cmd_h2h(args: argparse.Namespace) -> int:
         mirror_sides=not args.no_mirror,
         run_id=args.run_id,
     )
-    out = _save_scorecard(sc.to_dict(), Path(args.results_dir))
-    print(json.dumps(sc.summary, indent=2))
-    print(f"Saved H2H scorecard: {out}")
+    _save_scorecard(sc, args.results_dir, "H2H ")
     return 0
 
 
@@ -136,9 +133,7 @@ def _cmd_bridge(args: argparse.Namespace) -> int:
         max_write_chunk=args.max_write_chunk,
         run_id=_validate_run_id(args.run_id),
     )
-    out = _save_scorecard(sc.to_dict(), Path(args.results_dir))
-    print(json.dumps(sc.summary, indent=2))
-    print(f"Saved bridge scorecard: {out}")
+    _save_scorecard(sc, args.results_dir, "bridge ")
     return 0 if sc.summary["bridge_pass"] else 1
 
 
@@ -161,14 +156,11 @@ def _cmd_arena(args: argparse.Namespace) -> int:
             temperature=args.temperature,
             timeout_sec=args.timeout,
         )
-    elif args.bot == "cmd":
+    else:
         if not args.command:
             print("error: --command is required when --bot cmd", file=sys.stderr)
             return 2
         bot = SubprocessBot(command=args.command, name=args.model or None, timeout_sec=args.timeout)
-    else:
-        print(f"error: unknown bot '{args.bot}'", file=sys.stderr)
-        return 2
 
     scenarios = args.scenarios.split(",") if args.scenarios else None
     sc = run_arena_suite(
@@ -183,24 +175,20 @@ def _cmd_arena(args: argparse.Namespace) -> int:
         track=args.track,
         run_id=args.run_id,
     )
-    out = _save_scorecard(sc.to_dict(), Path(args.results_dir))
-    print(json.dumps(sc.summary, indent=2))
-    print(f"Saved scorecard: {out}")
+    _save_scorecard(sc, args.results_dir)
     return 0
 
 
 def _cmd_oracle(args: argparse.Namespace) -> int:
-    golden_path = Path(args.golden) if args.golden else None
-    cases_file = Path(args.cases_file) if args.cases_file else None
     sc = grade_engine(
         engine_spec=args.engine,
         model_name=args.model,
         include_mechanics=not args.no_mechanics,
-        cases_file=cases_file,
+        cases_file=Path(args.cases_file) if args.cases_file else None,
         referee_cmd=args.referee_cmd or None,
         fuzz_count=args.fuzz,
         fuzz_seed=args.fuzz_seed,
-        golden_path=golden_path,
+        golden_path=Path(args.golden) if args.golden else None,
         perf_repeats=args.perf_repeats,
         docker_cpus=args.docker_cpus,
         timeout_sec=args.timeout,
@@ -208,9 +196,7 @@ def _cmd_oracle(args: argparse.Namespace) -> int:
         mode=args.mode,
         run_id=args.run_id,
     )
-    out = _save_scorecard(sc.to_dict(), Path(args.results_dir))
-    print(json.dumps(sc.summary, indent=2))
-    print(f"Saved scorecard: {out}")
+    _save_scorecard(sc, args.results_dir)
     return 0 if sc.summary["perfect_parity"] else 1
 
 
@@ -240,17 +226,13 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         require_self_report=not args.allow_missing_report,
         run_id=args.run_id,
     )
-    out = _save_scorecard(sc.to_dict(), Path(args.results_dir))
-    print(json.dumps(sc.summary, indent=2))
-    print(f"Saved audit scorecard: {out}")
+    _save_scorecard(sc, args.results_dir, "audit ")
     return 0 if sc.summary["verdict"] == "CLEAN" else 1
 
 
 def _cmd_leaderboard(args: argparse.Namespace) -> int:
-    results_dir = Path(args.results_dir)
-    cards = load_scorecards(results_dir)
-    md = render_markdown(cards)
-    print(md)
+    cards = load_scorecards(Path(args.results_dir))
+    print(render_markdown(cards))
     if args.html:
         html_path = Path(args.html)
         html_path.parent.mkdir(parents=True, exist_ok=True)
@@ -416,9 +398,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    return int(args.func(args))
+    args = build_parser().parse_args(argv)
+    return args.func(args)
 
 
 if __name__ == "__main__":

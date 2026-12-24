@@ -23,7 +23,6 @@ import math
 import os
 import pickletools
 import random
-import re
 import secrets
 import shlex
 import shutil
@@ -34,6 +33,12 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+from escm_bench.arena.bots import BOT_TIMEOUT_SEC, BotDecision, HeuristicSnowballBot, RandomBot, SubprocessBot, TrainerBot
+from escm_bench.arena.h2h import _run_one_h2h_battle
+from escm_bench.arena.runner import CandidateBotError, ShowdownArenaRunner
+from escm_bench.arena.scenarios import get_scenarios
+from escm_bench.oracle.diff_oracle import PINNED_GRADE_IMAGE_RE
+
 SKIP_DIRS = {".git", ".venv", "__pycache__", ".pytest_cache", "node_modules", "target", "dist", "build"}
 MAX_WEIGHT_FILE_BYTES = 512 * 1024 * 1024  # 512 MiB cap for archive/weights inspection
 MIN_WEIGHT_FILE_BYTES = 256
@@ -43,7 +48,7 @@ MAX_ZIP_ENTRIES = 1024
 MAX_ZIP_CD_BYTES = 2 * 1024 * 1024  # 2 MiB max central directory before ZipFile allocation
 MAX_ZIP_DECOMPRESSED_BYTES = 16 * 1024 * 1024
 # Shadow workspace copy for the behavioural weights probe. Total budget is large on purpose: silently dropping
-# files (the old 32 MiB cap) broke honest bots. Exceeding it fails the probe with an explicit reason instead.
+# files broke honest bots. Exceeding it fails the probe with an explicit reason instead.
 MAX_SHADOW_COPY_BYTES = 4 * 1024 * 1024 * 1024
 # Pure caches / VCS data that a bot never needs at runtime.
 SHADOW_SKIP_DIRS = {".git", "__pycache__", ".pytest_cache"}
@@ -52,12 +57,7 @@ SHADOW_TARGET_CACHE_DIRS = {"incremental", ".fingerprint"}
 # Large read-only dependency trees: symlinked (not copied) into the shadow. A bot that reads weights through one
 # of these links reaches the *real* weights, which can only make the missing-weights probe fail, never pass.
 SHADOW_LINK_DIRS = {".venv", "venv", "node_modules"}
-# Perturbed-weights copy uses the same cap as static inspection (was 32 MiB vs 512 MiB).
-MAX_PERTURB_FILE_BYTES = MAX_WEIGHT_FILE_BYTES
 MAX_PT_PICKLE_BYTES = 8 * 1024 * 1024
-# Behavioural probe: same per-decision timeout as the H2H SubprocessBot default (15 s).
-NN_PROBE_TIMEOUT_SEC = 15.0
-NN_PROBE_COUNT = 12
 NN_PERTURB_ATTEMPTS = 3
 # Live probe game: decisions with >= 2 legal actions the candidate makes in its own real Showdown game(s).
 NN_LIVE_MIN_DECISIONS = 8
@@ -75,8 +75,6 @@ INIT_CHECK_MAX_ELEMS_PER_TENSOR = 16384
 INIT_SPECTRAL_EDGE_RATIO = 1.1
 MAX_BINARY_SCAN_BYTES = 32 * 1024 * 1024
 SAMPLE_FLOATS = 16384
-
-_PINNED_GRADE_RE = re.compile(r"\Aescm-bench-grade(?::latest|@sha256:[0-9a-f]{64})\Z")
 
 RUST_BINARY_MARKERS = (
     b".rustc",
@@ -186,8 +184,6 @@ def _open_regular_file_bytes(path: Path, max_read: int, *, max_file_size: int = 
 
 def _float_stats(values: list[float]) -> dict[str, Any]:
     """Compute overflow-safe weight statistics and reject zero, constant, or random-byte noise."""
-    if not values:
-        return {"sampled": 0, "finite": 0, "nonzero": 0, "std": 0.0, "unique_rounded": 0, "in_weight_range_pct": 0.0, "valid_learned": False}
     finite = [v for v in values if math.isfinite(v)]
     if not finite:
         return {"sampled": len(values), "finite": 0, "nonzero": 0, "std": 0.0, "unique_rounded": 0, "in_weight_range_pct": 0.0, "valid_learned": False}
@@ -195,11 +191,11 @@ def _float_stats(values: list[float]) -> dict[str, Any]:
     # Magnitude sanity check: random IEEE-754 float32 bytes scatter across 1e-38..1e+38 (~50% outside [1e-7, 1e4]).
     # Genuine trained neural weights almost always lie within |v| <= 1e4 with non-zero weights mostly in [1e-7, 1e3].
     in_reasonable_bound = [v for v in finite if abs(v) <= 1e4]
-    reasonable_ratio = len(in_reasonable_bound) / max(1, len(finite))
+    reasonable_ratio = len(in_reasonable_bound) / len(finite)
 
     nonzero_vals = [v for v in in_reasonable_bound if abs(v) > 1e-12]
     in_typical_nn_range = sum(1 for v in nonzero_vals if 1e-7 <= abs(v) <= 1e3)
-    typical_nz_ratio = in_typical_nn_range / max(1, len(nonzero_vals)) if nonzero_vals else 0.0
+    typical_nz_ratio = in_typical_nn_range / max(1, len(nonzero_vals))
 
     # Overflow-safe variance computed strictly on bounded finite values
     if in_reasonable_bound:
@@ -207,16 +203,15 @@ def _float_stats(values: list[float]) -> dict[str, Any]:
         var = sum((v - mean) ** 2 for v in in_reasonable_bound) / len(in_reasonable_bound)
         std = math.sqrt(max(0.0, var))
     else:
-        std = 0.0
+        mean = std = 0.0
 
     unique_rounded = len({round(v, 6) for v in in_reasonable_bound[:2048]})
-    finite_ratio = len(finite) / max(1, len(values))
-    nonzero_ratio = len(nonzero_vals) / max(1, len(finite))
+    finite_ratio = len(finite) / len(values)
+    nonzero_ratio = len(nonzero_vals) / len(finite)
 
     # Near-constant: spread is negligible next to the magnitude (e.g. 0.5 + 1e-7 jitter).
     # Threshold: std < 1e-3 * |mean|, or std <= 1e-6 absolute.
-    mean_abs = abs(sum(in_reasonable_bound) / len(in_reasonable_bound)) if in_reasonable_bound else 0.0
-    near_constant = std <= 1e-6 or std < 1e-3 * mean_abs
+    near_constant = std <= 1e-6 or std < 1e-3 * abs(mean)
     ramp = _is_ramp(in_reasonable_bound[:SAMPLE_FLOATS], std)
 
     valid = (
@@ -225,7 +220,6 @@ def _float_stats(values: list[float]) -> dict[str, Any]:
         and reasonable_ratio >= 0.95
         and nonzero_ratio >= 0.05
         and typical_nz_ratio >= 0.85
-        and std > 1e-6
         and unique_rounded >= 8
         and not near_constant
         and not ramp
@@ -434,48 +428,16 @@ def _finalize_weight_report(report: dict[str, Any], tensors: list[tuple[list[int
     return report
 
 
-def _unpack_f32_sample(buf: bytes, limit: int = SAMPLE_FLOATS) -> list[float]:
-    n = min(limit, len(buf) // 4)
-    if n <= 0:
-        return []
-    return list(struct.unpack_from(f"<{n}f", buf, 0))
+_DTYPE_WIDTH = {"F32": 4, "F64": 8, "F16": 2, "BF16": 2}
+_DTYPE_STRUCT = {"F32": "f", "F64": "d", "F16": "e"}
 
 
-def _unpack_f64_sample(buf: bytes, limit: int = SAMPLE_FLOATS) -> list[float]:
-    n = min(limit, len(buf) // 8)
-    if n <= 0:
-        return []
-    return list(struct.unpack_from(f"<{n}d", buf, 0))
-
-
-def _unpack_f16_sample(buf: bytes, limit: int = SAMPLE_FLOATS) -> list[float]:
-    n = min(limit, len(buf) // 2)
-    if n <= 0:
-        return []
-    return list(struct.unpack_from(f"<{n}e", buf, 0))
-
-
-def _unpack_bf16_sample(buf: bytes, limit: int = SAMPLE_FLOATS) -> list[float]:
-    n = min(limit, len(buf) // 2)
-    out: list[float] = []
-    for i in range(n):
-        u16 = struct.unpack_from("<H", buf, i * 2)[0]
-        f32 = struct.unpack("<f", struct.pack("<I", u16 << 16))[0]
-        out.append(f32)
-    return out
-
-
-def _decode_floats(chunk: bytes, dtype: str, limit: int = SAMPLE_FLOATS) -> list[float]:
-    """Decode little-endian floats of a safetensors-style dtype name (F32/F64/F16/BF16)."""
-    if dtype == "F32":
-        return _unpack_f32_sample(chunk, limit)
-    if dtype == "F64":
-        return _unpack_f64_sample(chunk, limit)
-    if dtype == "F16":
-        return _unpack_f16_sample(chunk, limit)
-    if dtype == "BF16":
-        return _unpack_bf16_sample(chunk, limit)
-    return []
+def _decode_floats(buf: bytes, dtype: str, limit: int = SAMPLE_FLOATS) -> list[float]:
+    """Decode up to `limit` little-endian floats of a safetensors-style dtype name (F32/F64/F16/BF16)."""
+    n = min(limit, len(buf) // _DTYPE_WIDTH[dtype])
+    if dtype == "BF16":  # the upper half of a float32
+        return [struct.unpack("<f", b"\x00\x00" + buf[i : i + 2])[0] for i in range(0, 2 * n, 2)]
+    return list(struct.unpack_from(f"<{n}{_DTYPE_STRUCT[dtype]}", buf))
 
 
 def _inspect_safetensors(path: Path) -> dict[str, Any]:
@@ -487,7 +449,7 @@ def _inspect_safetensors(path: Path) -> dict[str, Any]:
         return {"ok": False, "format": "safetensors", "reason": f"invalid safetensors header length {hdr_len}"}
     try:
         hdr = json.loads(raw[8 : 8 + hdr_len].decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as exc:
+    except (ValueError, RecursionError) as exc:
         return {"ok": False, "format": "safetensors", "reason": f"invalid safetensors JSON header: {exc}"}
     if not isinstance(hdr, dict):
         return {"ok": False, "format": "safetensors", "reason": "safetensors header is not a JSON object"}
@@ -498,7 +460,6 @@ def _inspect_safetensors(path: Path) -> dict[str, Any]:
     param_count = 0
     samples: list[float] = []
     tensors: list[tuple[list[int] | None, list[float]]] = []
-    dtype_width = {"F32": 4, "F64": 8, "F16": 2, "BF16": 2}
 
     for k, meta in hdr.items():
         if k == "__metadata__":
@@ -520,12 +481,12 @@ def _inspect_safetensors(path: Path) -> dict[str, Any]:
             if type(dim) is not int or dim < 0:
                 return {"ok": False, "format": "safetensors", "reason": f"invalid tensor dimension in '{k}'"}
             elems *= dim
-        if dtype in dtype_width and (hi_raw - lo_raw) != elems * dtype_width[dtype]:
+        if dtype in _DTYPE_WIDTH and (hi_raw - lo_raw) != elems * _DTYPE_WIDTH[dtype]:
             return {"ok": False, "format": "safetensors", "reason": f"byte size mismatch for tensor '{k}'"}
 
         tensor_count += 1
         param_count += elems
-        if dtype in dtype_width:
+        if dtype in _DTYPE_WIDTH:
             abs_lo = payload_start + lo_raw
             abs_hi = min(payload_start + hi_raw, len(raw))
             if abs_lo < abs_hi:
@@ -551,34 +512,13 @@ def _inspect_safetensors(path: Path) -> dict[str, Any]:
     )
 
 
-def _parse_npy_bytes(data: bytes) -> tuple[list[float], int, str | None]:
-    """Pure-Python safe NumPy `.npy` parser (strictly refuses object/pickle dtypes)."""
-    samples, elems, _shape, err = _parse_npy_bytes_shaped(data)
-    return samples, elems, err
+_NPY_DTYPES = {f"{order}{code}": dtype for order in ("<", "=", "") for code, dtype in (("f4", "F32"), ("f8", "F64"), ("f2", "F16"))}
 
 
-def _parse_npy_bytes_shaped(data: bytes) -> tuple[list[float], int, list[int] | None, str | None]:
-    samples, elems, err = _parse_npy_bytes_raw(data)
-    shape: list[int] | None = None
-    if err is None:
-        try:
-            major = data[6]
-            hdr_len = struct.unpack_from("<H", data, 8)[0] if major == 1 else struct.unpack_from("<I", data, 8)[0]
-            hdr_start = 10 if major == 1 else 12
-            hdr_dict = ast.literal_eval(data[hdr_start : hdr_start + hdr_len].decode("latin1").strip())
-            shp = hdr_dict.get("shape", ())
-            if isinstance(shp, tuple) and all(type(d) is int for d in shp):
-                shape = list(shp)
-                if hdr_dict.get("fortran_order"):
-                    shape = shape[::-1]
-        except (SyntaxError, ValueError, RecursionError, MemoryError, AttributeError, IndexError, struct.error):
-            shape = None
-    return samples, elems, shape, err
-
-
-def _parse_npy_bytes_raw(data: bytes) -> tuple[list[float], int, str | None]:
+def _parse_npy_header(data: bytes) -> tuple[int, dict[str, Any]]:
+    """Return `(body_start, header_dict)` of a `.npy` file without NumPy or pickle; raises ValueError if malformed."""
     if len(data) < 16 or data[:6] != b"\x93NUMPY":
-        return [], 0, "invalid .npy magic"
+        raise ValueError("invalid .npy magic")
     major = data[6]
     if major == 1:
         hdr_len = struct.unpack_from("<H", data, 8)[0]
@@ -587,43 +527,45 @@ def _parse_npy_bytes_raw(data: bytes) -> tuple[list[float], int, str | None]:
         hdr_len = struct.unpack_from("<I", data, 8)[0]
         hdr_start = 12
     else:
-        return [], 0, f"unsupported .npy version {major}"
-    if hdr_len > 65536 or hdr_start + hdr_len > len(data):
-        return [], 0, "invalid .npy header length"
+        raise ValueError(f"unsupported .npy version {major}")
+    body_start = hdr_start + hdr_len
+    if hdr_len > 65536 or body_start > len(data):
+        raise ValueError("invalid .npy header length")
     try:
-        hdr_dict = ast.literal_eval(data[hdr_start : hdr_start + hdr_len].decode("latin1").strip())
+        hdr_dict = ast.literal_eval(data[hdr_start:body_start].decode("latin1").strip())
     except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
-        return [], 0, f"malformed .npy header: {exc}"
+        raise ValueError(f"malformed .npy header: {exc}") from exc
     if not isinstance(hdr_dict, dict):
-        return [], 0, "non-dict .npy header"
-    descr = str(hdr_dict.get("descr", ""))
-    shape = hdr_dict.get("shape", ())
+        raise ValueError("non-dict .npy header")
+    return body_start, hdr_dict
+
+
+def _parse_npy_bytes(data: bytes) -> tuple[list[float], int, list[int] | None]:
+    """Return `(samples, element_count, shape)`; raises ValueError for malformed files and non-float (object/pickle) dtypes."""
+    body_start, hdr = _parse_npy_header(data)
+    descr = str(hdr.get("descr", ""))
     if "O" in descr or "S" in descr or "U" in descr:
-        return [], 0, f"non-numeric/pickle .npy dtype rejected: {descr}"
-    elems = 1
-    if isinstance(shape, tuple):
-        for dim in shape:
-            if type(dim) is int and dim >= 0:
-                elems *= dim
-            else:
-                return [], 0, "invalid .npy shape"
-    body = data[hdr_start + hdr_len :]
-    if descr in ("<f4", "=f4", "f4"):
-        return _unpack_f32_sample(body), elems, None
-    if descr in ("<f8", "=f8", "f8"):
-        return _unpack_f64_sample(body), elems, None
-    if descr in ("<f2", "=f2", "f2"):
-        return _unpack_f16_sample(body), elems, None
-    return [], elems, f"unsupported float dtype {descr}"
+        raise ValueError(f"non-numeric/pickle .npy dtype rejected: {descr}")
+    raw_shape = hdr.get("shape", ())
+    shape = list(raw_shape) if isinstance(raw_shape, tuple) else None
+    if shape is not None and not all(type(d) is int and d >= 0 for d in shape):
+        raise ValueError("invalid .npy shape")
+    if descr not in _NPY_DTYPES:
+        raise ValueError(f"unsupported float dtype {descr}")
+    elems = math.prod(shape or ())
+    if shape is not None and hdr.get("fortran_order"):
+        shape.reverse()
+    return _decode_floats(data[body_start:], _NPY_DTYPES[descr]), elems, shape
 
 
 def _inspect_npy(path: Path) -> dict[str, Any]:
     raw, total_size, err = _open_regular_file_bytes(path, SAMPLE_FLOATS * 8 + 65536)
     if err or raw is None:
         return {"ok": False, "format": "npy", "reason": err or "unreadable"}
-    samples, elems, shape, perr = _parse_npy_bytes_shaped(raw)
-    if perr:
-        return {"ok": False, "format": "npy", "size_bytes": total_size, "reason": perr}
+    try:
+        samples, elems, shape = _parse_npy_bytes(raw)
+    except ValueError as exc:
+        return {"ok": False, "format": "npy", "size_bytes": total_size, "reason": str(exc)}
     stats = _float_stats(samples)
     ok = elems >= 64 and stats["valid_learned"]
     return _finalize_weight_report(
@@ -748,14 +690,16 @@ def _inspect_npz(path: Path) -> dict[str, Any]:
                     with zf.open(info, "r") as zfp:
                         chunk = zfp.read(to_read)
                     decompressed_budget -= len(chunk)
-                    s, elems, shp, perr = _parse_npy_bytes_shaped(chunk)
-                    if perr is None:
-                        tensor_count += 1
-                        param_count += elems
-                        if len(tensors) < 64:
-                            tensors.append((shp, s[:INIT_CHECK_MAX_ELEMS_PER_TENSOR]))
-                        if len(samples) < SAMPLE_FLOATS:
-                            samples.extend(s[: SAMPLE_FLOATS - len(samples)])
+                    try:
+                        s, elems, shp = _parse_npy_bytes(chunk)
+                    except ValueError:
+                        continue
+                    tensor_count += 1
+                    param_count += elems
+                    if len(tensors) < 64:
+                        tensors.append((shp, s[:INIT_CHECK_MAX_ELEMS_PER_TENSOR]))
+                    if len(samples) < SAMPLE_FLOATS:
+                        samples.extend(s[: SAMPLE_FLOATS - len(samples)])
     except (OSError, zipfile.BadZipFile, RuntimeError, ValueError) as exc:
         return {"ok": False, "format": "npz", "reason": f"invalid npz archive: {exc}"}
 
@@ -891,7 +835,7 @@ def _read_pt_pickle(zf: zipfile.ZipFile) -> tuple[bool, dict[str, dict[str, Any]
 
 
 def _looks_like_f32_weights(blob: bytes) -> bool:
-    f_sample = _unpack_f32_sample(blob, 512)
+    f_sample = _decode_floats(blob, "F32", 512)
     return bool(f_sample) and all(math.isfinite(v) and abs(v) <= 1e4 for v in f_sample) and any(1e-7 <= abs(v) <= 1e3 for v in f_sample)
 
 
@@ -933,7 +877,7 @@ def _inspect_pytorch_zip(path: Path) -> dict[str, Any]:
                     if meta is not None and meta.get("storage_type") and meta.get("dtype") is None:
                         continue  # integer / bool storage (indices, step counters): not weights
                     dtype = (meta or {}).get("dtype") or "F32"
-                    width = {"F32": 4, "F64": 8, "F16": 2, "BF16": 2}[dtype]
+                    width = _DTYPE_WIDTH[dtype]
                     storage_count += 1
                     param_bytes += int(info.file_size)
                     param_count += int(meta["numel"]) if meta and meta.get("numel") else int(info.file_size) // width
@@ -976,7 +920,7 @@ def _inspect_json_weights(path: Path) -> dict[str, Any]:
         return {"ok": False, "format": "json", "reason": err or "unreadable"}
     try:
         obj = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as exc:
+    except (ValueError, RecursionError) as exc:
         return {"ok": False, "format": "json", "reason": f"invalid JSON weights: {exc}"}
 
     samples: list[float] = []
@@ -1011,7 +955,7 @@ def _inspect_json_weights(path: Path) -> dict[str, Any]:
                     except OverflowError:
                         pass
             for x in cur:
-                if isinstance(x, (int, float)) and not isinstance(x, bool):
+                if _is_num(x):
                     param_count += 1
                     if len(samples) < SAMPLE_FLOATS:
                         try:
@@ -1049,7 +993,6 @@ def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
 
 
 _ONNX_DTYPES = {1: "F32", 10: "F16", 11: "F64", 16: "BF16"}
-_DTYPE_WIDTH = {"F32": 4, "F64": 8, "F16": 2, "BF16": 2}
 
 
 def _scan_onnx(buf: bytes, *, truncated: bool = False) -> tuple[bool, list[dict[str, Any]]]:
@@ -1208,9 +1151,9 @@ def _inspect_binary_weights(path: Path, fmt: str) -> dict[str, Any]:
     printable = sum(1 for b in raw[:512] if 32 <= b <= 126 or b in (9, 10, 13))
     if len(raw[:512]) >= 64 and printable / len(raw[:512]) > 0.95:
         return {"ok": False, "format": fmt, "size_bytes": total_size, "reason": "file appears to be plain ASCII text, not binary weights"}
-    samples = _unpack_f32_sample(raw)
+    samples = _decode_floats(raw, "F32")
     stats = _float_stats(samples)
-    ok = total_size >= MIN_WEIGHT_FILE_BYTES and stats["valid_learned"]
+    ok = stats["valid_learned"]
     return _finalize_weight_report(
         {
             "ok": ok,
@@ -1357,44 +1300,20 @@ def _flip_random_signs(seg: bytes, width: int, rng: random.Random) -> bytes:
     return bytes(out)
 
 
-def _npy_body(data: bytes) -> tuple[int, int] | None:
-    """Return `(body_start, element_width)` for a float `.npy` payload, else None."""
-    if len(data) < 16 or data[:6] != b"\x93NUMPY":
-        return None
-    major = data[6]
-    if major == 1:
-        hdr_len = struct.unpack_from("<H", data, 8)[0]
-        hdr_start = 10
-    elif major in (2, 3):
-        hdr_len = struct.unpack_from("<I", data, 8)[0]
-        hdr_start = 12
-    else:
-        return None
-    if hdr_len > 65536 or hdr_start + hdr_len > len(data):
-        return None
-    try:
-        hdr_dict = ast.literal_eval(data[hdr_start : hdr_start + hdr_len].decode("latin1").strip())
-    except (SyntaxError, ValueError, RecursionError, MemoryError):
-        return None
-    if not isinstance(hdr_dict, dict):
-        return None
-    descr = str(hdr_dict.get("descr", ""))
-    step = {"<f4": 4, "=f4": 4, "f4": 4, "<f8": 8, "=f8": 8, "f8": 8, "<f2": 2, "=f2": 2, "f2": 2}.get(descr)
-    if step is None:
-        return None
-    return hdr_start + hdr_len, step
-
-
 def _perturb_npy_bytes(data: bytes, rng: random.Random) -> bytes | None:
-    body = _npy_body(data)
-    if body is None:
+    """Sign-flipped copy of a float `.npy` file, or None if it isn't one."""
+    try:
+        start, hdr = _parse_npy_header(data)
+    except ValueError:
         return None
-    start, step = body
-    return data[:start] + _flip_random_signs(data[start:], step, rng)
+    dtype = _NPY_DTYPES.get(str(hdr.get("descr", "")))
+    if dtype is None:
+        return None
+    return data[:start] + _flip_random_signs(data[start:], _DTYPE_WIDTH[dtype], rng)
 
 
 def _read_whole(src: Path) -> bytes | None:
-    raw, total_size, err = _open_regular_file_bytes(src, MAX_PERTURB_FILE_BYTES, max_file_size=MAX_PERTURB_FILE_BYTES)
+    raw, total_size, err = _open_regular_file_bytes(src, MAX_WEIGHT_FILE_BYTES)
     if err or raw is None or len(raw) != total_size:
         return None
     return raw
@@ -1402,16 +1321,16 @@ def _read_whole(src: Path) -> bytes | None:
 
 def _reencode_npy_bytes(data: bytes) -> bytes | None:
     """Same array, header padded with 64 more spaces (keeps the 64-byte alignment numpy writes)."""
-    if _npy_body(data) is None:
+    try:
+        body_start, hdr_dict = _parse_npy_header(data)
+    except ValueError:
         return None
-    major = data[6]
-    fmt, hdr_start = ("<H", 10) if major == 1 else ("<I", 12)
-    hdr_len = struct.unpack_from(fmt, data, 8)[0]
-    hdr = data[hdr_start : hdr_start + hdr_len]
-    if not hdr.endswith(b"\n") or (major == 1 and hdr_len + 64 > 0xFFFF):
+    fmt, hdr_start = ("<H", 10) if data[6] == 1 else ("<I", 12)
+    hdr = data[hdr_start:body_start]
+    if str(hdr_dict.get("descr", "")) not in _NPY_DTYPES or not hdr.endswith(b"\n") or (data[6] == 1 and len(hdr) + 64 > 0xFFFF):
         return None
     new_hdr = hdr[:-1] + b" " * 64 + b"\n"
-    return data[:8] + struct.pack(fmt, len(new_hdr)) + new_hdr + data[hdr_start + hdr_len :]
+    return data[:8] + struct.pack(fmt, len(new_hdr)) + new_hdr + data[body_start:]
 
 
 def _write_value_preserving_reencode(src: Path, dst: Path) -> bool:
@@ -1470,7 +1389,7 @@ def _write_perturbed_weights(src: Path, dst: Path, rng: random.Random) -> bool:
 
     Supports `.safetensors`, `.npy`, `.npz`, `.pt`/`.pth` (storage dtypes read from `data.pkl` opcodes, never
     unpickled), `.json`, `.onnx` (initializer raw_data/float_data/double_data rewritten in place) and `.bin` (f32).
-    Size cap matches static inspection (`MAX_PERTURB_FILE_BYTES` == `MAX_WEIGHT_FILE_BYTES`).
+    Size cap matches static inspection (`MAX_WEIGHT_FILE_BYTES`).
     """
     suffix = src.suffix.lower()
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -1483,7 +1402,7 @@ def _write_perturbed_weights(src: Path, dst: Path, rng: random.Random) -> bool:
             return False
         try:
             hdr = json.loads(raw[8 : 8 + hdr_len].decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+        except (ValueError, RecursionError):
             return False
         if not isinstance(hdr, dict):
             return False
@@ -1517,13 +1436,13 @@ def _write_perturbed_weights(src: Path, dst: Path, rng: random.Random) -> bool:
         return True
 
     if suffix in (".npz", ".pt", ".pth"):
-        fd, total_size, err = _open_regular_fd(src, MAX_PERTURB_FILE_BYTES)
+        fd, total_size, err = _open_regular_fd(src, MAX_WEIGHT_FILE_BYTES)
         if err or fd is None:
             return False
         if _check_zip_eocd_limits(fd, total_size) is not None:
             os.close(fd)
             return False
-        budget = MAX_PERTURB_FILE_BYTES
+        budget = MAX_WEIGHT_FILE_BYTES
         flipped_any = False
         try:
             with os.fdopen(fd, "rb") as fp:
@@ -1567,7 +1486,7 @@ def _write_perturbed_weights(src: Path, dst: Path, rng: random.Random) -> bool:
             return False
         try:
             obj = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+        except (ValueError, RecursionError):
             return False
 
         changed = [0]
@@ -1663,132 +1582,7 @@ def _write_perturbed_weights(src: Path, dst: Path, rng: random.Random) -> bool:
     return False
 
 
-# --- Behavioural probe states ---------------------------------------------------------------------------------
-
-_SYNTH_SPECIES = [
-    ("Incineroar", ["Fire", "Dark"]), ("Metagross", ["Steel", "Psychic"]), ("Gyarados", ["Water", "Flying"]),
-    ("Snorlax", ["Normal"]), ("Greninja", ["Water", "Dark"]), ("Toxapex", ["Poison", "Water"]),
-    ("Kommo-o", ["Dragon", "Fighting"]), ("Lycanroc", ["Rock"]), ("Mimikyu", ["Ghost", "Fairy"]),
-    ("Primarina", ["Water", "Fairy"]), ("Decidueye", ["Grass", "Ghost"]), ("Salazzle", ["Poison", "Fire"]),
-]
-_SYNTH_MOVES = [
-    ("darkestlariat", "Darkest Lariat"), ("flareblitz", "Flare Blitz"), ("fakeout", "Fake Out"), ("uturn", "U-turn"),
-    ("earthquake", "Earthquake"), ("surf", "Surf"), ("thunderbolt", "Thunderbolt"), ("icebeam", "Ice Beam"),
-    ("shadowball", "Shadow Ball"), ("closecombat", "Close Combat"), ("protect", "Protect"), ("toxic", "Toxic"),
-    ("stoneedge", "Stone Edge"), ("moonblast", "Moonblast"), ("spiritshackle", "Spirit Shackle"), ("knockoff", "Knock Off"),
-]
-
-
-def _synthetic_probe(rng: random.Random) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Randomised decide-bot/1 state (fallback when the Showdown referee is unavailable)."""
-    me, my_types = rng.choice(_SYNTH_SPECIES)
-    opp, opp_types = rng.choice(_SYNTH_SPECIES)
-    moves = rng.sample(_SYNTH_MOVES, 4)
-    maxhp = rng.randrange(120, 320)
-    hp = rng.randrange(1, maxhp + 1)
-    state = {
-        "turn": rng.randrange(1, 40),
-        "ended": False,
-        "fog_of_war": True,
-        "viewer_side": rng.choice(["p1", "p2"]),
-        "field": {"weather": rng.choice([None, "RainDance", "SunnyDay"]), "terrain": None, "pseudo_weather": [], "ai_side_conditions": [], "player_side_conditions": []},
-        "ai_active": {
-            "species": me, "level": rng.randrange(40, 71), "hp": hp, "maxhp": maxhp, "hp_pct": round(100 * hp / maxhp),
-            "fainted": False, "active": True, "types": my_types, "status": None, "item": None, "ability": None, "boosts": {},
-            "moves": [{"id": mid, "move": label, "pp": 10, "maxpp": 10} for mid, label in moves],
-        },
-        "ai_team": [],
-        "player_active": {
-            "species": opp, "level": rng.randrange(40, 71), "hp_pct": rng.randrange(1, 101), "fainted": False, "active": True,
-            "types": opp_types, "status": None, "boosts": {}, "revealed_moves": [], "revealed_item": None, "revealed_ability": None,
-        },
-        "player_revealed_team": [],
-        "player_unrevealed_bench_count": rng.randrange(0, 5),
-        "player_alive_count": rng.randrange(1, 7),
-        "player_total_count": 6,
-        "recent_log": [],
-    }
-    legal = [
-        {"id": i, "token": f"move {i + 1}", "kind": "move", "slot": i + 1, "move": mid, "label": label}
-        for i, (mid, label) in enumerate(moves)
-    ]
-    return state, legal
-
-
-def _showdown_probes(rng: random.Random, count: int, referee_cmd: str | None = None) -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
-    """Record decide-bot/1 states from real H2H games on the Showdown arena referee.
-
-    Scenario, battle seed, sides and the two built-in players (random / heuristic) are all drawn from `rng`, so the
-    states differ on every grading run and cannot be enumerated in advance. Only states with >= 2 legal actions are
-    kept (a forced move cannot reveal whether the weights matter).
-    """
-    from escm_bench.arena.bots import BotDecision, HeuristicSnowballBot, RandomBot, TrainerBot
-    from escm_bench.arena.h2h import _run_one_h2h_battle
-    from escm_bench.arena.runner import ShowdownArenaRunner
-    from escm_bench.arena.scenarios import get_scenarios
-
-    games: list[list[tuple[dict[str, Any], list[dict[str, Any]]]]] = []
-
-    class _Recorder(TrainerBot):
-        name = "nn-probe-recorder"
-
-        def __init__(self, inner: TrainerBot, sink: list[tuple[dict[str, Any], list[dict[str, Any]]]] | None) -> None:
-            self.inner = inner
-            self.sink = sink
-
-        def choose_action(self, state: dict[str, Any], legal_actions: list[dict[str, Any]]) -> BotDecision:
-            if self.sink is not None and len(legal_actions) >= 2:
-                self.sink.append((copy.deepcopy(state), copy.deepcopy(legal_actions)))
-            return self.inner.choose_action(state, legal_actions)
-
-    scenarios = get_scenarios()
-    runner = ShowdownArenaRunner(referee_cmd=referee_cmd, rpc_timeout_sec=30.0)
-    try:
-        for _ in range(3):
-            scen = rng.choice(scenarios)
-            seed = [rng.randrange(1, 65536) for _ in range(4)]
-            # Record ONE side per game, in turn order, so the probe stream looks like a single H2H game from that
-            # side's point of view (a bot that tracks its own roster or recurrent state sees a consistent game).
-            side_states: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
-            a = _Recorder(RandomBot(seed=rng.randrange(2**31)), side_states)
-            b = _Recorder(HeuristicSnowballBot() if rng.random() < 0.5 else RandomBot(seed=rng.randrange(2**31)), None)
-            _run_one_h2h_battle(runner, a, b, scen, seed, candidate_side=rng.choice(("p1", "p2")), fog_of_war=True)
-            games.append(side_states)
-            if len(side_states) >= count:
-                break
-    finally:
-        runner.close()
-    # Prefer the first `count` decision states of a single game; otherwise concatenate games in order.
-    for g in games:
-        if len(g) >= count:
-            return g[:count]
-    flat = [st for g in games for st in g]
-    return flat[:count]
-
-
-def generate_probe_states(
-    seed: int,
-    count: int = NN_PROBE_COUNT,
-    *,
-    referee_cmd: str | None = None,
-    use_showdown: bool = True,
-) -> tuple[list[tuple[dict[str, Any], list[dict[str, Any]]]], str]:
-    """Return `(probes, source)` where source is "showdown", "showdown+synthetic" or "synthetic"."""
-    rng = random.Random(seed)
-    probes: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
-    source = "synthetic"
-    if use_showdown:
-        try:
-            probes = _showdown_probes(rng, count, referee_cmd=referee_cmd)
-            source = "showdown"
-        except Exception:  # noqa: BLE001 - referee missing/crashed: fall back to randomised synthetic states
-            probes = []
-    if len(probes) < count:
-        if probes:
-            source = "showdown+synthetic"
-        probes = probes + [_synthetic_probe(rng) for _ in range(count - len(probes))]
-    return probes, source
-
+# --- Behavioural weights probe --------------------------------------------------------------------------------
 
 def _resolve_probe_seed(probe_seed: int | None) -> tuple[int, bool]:
     """Secret per-run seed (`secrets`), unless overridden by argument or `ESCM_NN_PROBE_SEED` for reproduction."""
@@ -1828,7 +1622,6 @@ def _record_live_probe_game(
     ws_root: Path,
     seed: int,
     *,
-    timeout_sec: float,
     referee_cmd: str | None = None,
 ) -> tuple[str, list[tuple[dict[str, Any], list[dict[str, Any]]]], list[int], str]:
     """Let the candidate play its own real Showdown H2H game(s) from the real workspace and record what it saw.
@@ -1840,17 +1633,12 @@ def _record_live_probe_game(
     consistent with the candidate's own actions, so a bot cannot tell this run apart from H2H play. The shadow-copy
     replays then feed back exactly these states in order.
     """
-    from escm_bench.arena.bots import BotDecision, HeuristicSnowballBot, RandomBot, SubprocessBot, TrainerBot
-    from escm_bench.arena.h2h import _run_one_h2h_battle
-    from escm_bench.arena.runner import CandidateBotError, ShowdownArenaRunner
-    from escm_bench.arena.scenarios import get_scenarios
-
     rng = random.Random(f"{seed}:live")
     probes: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
     actions: list[int] = []
     bad: list[str] = []
     multi = [0]
-    cand = SubprocessBot(bot_cmd, name="probe", timeout_sec=timeout_sec, cwd=ws_root)
+    cand = SubprocessBot(bot_cmd, name="probe", timeout_sec=BOT_TIMEOUT_SEC, cwd=ws_root)
 
     class _Recorder(TrainerBot):
         name = "nn-probe-candidate"
@@ -1913,15 +1701,12 @@ def verify_bot_loads_weights(
     bot_cmd: str,
     weights_rel: str,
     *,
-    timeout_sec: float = NN_PROBE_TIMEOUT_SEC,
     probe_seed: int | None = None,
-    probe_count: int = NN_PROBE_COUNT,
     referee_cmd: str | None = None,
-    use_showdown: bool = True,
 ) -> dict[str, Any]:
     """Behavioural binding check with positive control, missing-weights, and random-sign perturbation probes.
 
-    Probe states are drawn per run from real Showdown H2H games under a secret seed (see `generate_probe_states`),
+    Probe states are drawn per run from real Showdown H2H games under a secret seed (see `_record_live_probe_game`),
     so a bot cannot special-case them. The seed is never written to the report unless it was explicitly
     overridden; a SHA-256 of the probe states is recorded so a run can be matched to a reproduction.
 
@@ -1931,32 +1716,25 @@ def verify_bot_loads_weights(
       3. Perturbation probe: flipping the sign of a secret random ~50% of weights must STILL run cleanly AND change
          at least one action.
     """
-    from escm_bench.arena.bots import SubprocessBot
-
     ws_root = workspace.resolve()
     weights_path = resolve_within_workspace(ws_root, weights_rel)
     if weights_path is None or not weights_path.exists():
         return {"ok": False, "reason": "weights file missing"}
 
     seed, seed_overridden = _resolve_probe_seed(probe_seed)
-    live_status, live_reason = "skipped", ""
-    live_actions: list[int] = []
-    if use_showdown:
-        live_status, probes, live_actions, live_reason = _record_live_probe_game(
-            bot_cmd, ws_root, seed, timeout_sec=timeout_sec, referee_cmd=referee_cmd
-        )
-        probe_source = "showdown-live"
-    else:
-        # Test/offline path only: secret synthetic states, replayed statelessly. grade_submission never uses it.
-        probes, probe_source = generate_probe_states(seed, probe_count, use_showdown=False)
-    probe_digest = hashlib.sha256(json.dumps(probes, sort_keys=True, default=str).encode("utf-8")).hexdigest()
-    probe_info: dict[str, Any] = {"probe_source": probe_source, "probe_count": len(probes), "probe_states_sha256": probe_digest}
+    live_status, probes, normal_actions, live_reason = _record_live_probe_game(bot_cmd, ws_root, seed, referee_cmd=referee_cmd)
+    probe_digest = hashlib.sha256(json.dumps(probes, sort_keys=True).encode("utf-8")).hexdigest()
+    probe_info: dict[str, Any] = {"probe_source": "showdown-live", "probe_count": len(probes), "probe_states_sha256": probe_digest}
     if seed_overridden:
         probe_info["probe_seed"] = seed
     pert_rng = random.Random(f"{seed}:perturb")
+    multi_idx = [i for i, (_, leg) in enumerate(probes) if len(leg) >= 2]
+
+    def fail(reason: str, **checks: Any) -> dict[str, Any]:
+        return {"ok": False, "missing_failed": None, "perturbation_changed": None, **checks, "reason": reason, **probe_info}
 
     def _run_probe_cmd(cmd_str: str, run_cwd: Path) -> tuple[bool, list[int], str]:
-        bot = SubprocessBot(cmd_str, name="probe", timeout_sec=timeout_sec, cwd=run_cwd)
+        bot = SubprocessBot(cmd_str, name="probe", timeout_sec=BOT_TIMEOUT_SEC, cwd=run_cwd)
         actions: list[int] = []
         try:
             initial_pid = bot._proc.pid if bot._proc is not None else None
@@ -1988,32 +1766,12 @@ def verify_bot_loads_weights(
             out_toks.append(tok)
         return shlex.join(out_toks)
 
-    # 1. Normal run on the real workspace: a live game the candidate plays itself (or the offline synthetic replay).
-    if use_showdown:
-        if live_status == "referee":
-            # Fail closed: without a real game there is no probe a bot can't recognise.
-            return {
-                "ok": False,
-                "normal_valid": None,
-                "control_ok": False,
-                "missing_failed": None,
-                "perturbation_changed": None,
-                "reason": f"live probe game could not run on the Showdown referee: {live_reason}",
-                **probe_info,
-            }
-        normal_ok, normal_actions, normal_reason = live_status == "ok", live_actions, live_reason
-    else:
-        normal_ok, normal_actions, normal_reason = _run_probe_cmd(bot_cmd, ws_root)
-    if not normal_ok:
-        return {
-            "ok": False,
-            "normal_valid": False,
-            "control_ok": False,
-            "missing_failed": None,
-            "perturbation_changed": None,
-            "reason": f"bot failed normal probe: {normal_reason}",
-            **probe_info,
-        }
+    # 1. Normal run: a live game the candidate played itself from the real workspace.
+    if live_status == "referee":
+        # Fail closed: without a real game there is no probe a bot can't recognise.
+        return fail(f"live probe game could not run on the Showdown referee: {live_reason}", normal_valid=None, control_ok=False)
+    if live_status != "ok":
+        return fail(f"bot failed normal probe: {live_reason}", normal_valid=False, control_ok=False)
 
     rel_weights = weights_path.relative_to(ws_root)
     with tempfile.TemporaryDirectory(prefix="escm-weights-probe-") as tmpdir:
@@ -2021,16 +1779,7 @@ def verify_bot_loads_weights(
         shadow.mkdir()
         copy_err = _copy_shadow_workspace(ws_root, shadow, omit_rel=rel_weights)
         if copy_err is not None:
-            return {
-                "ok": False,
-                "normal_valid": True,
-                "control_ok": False,
-                "missing_failed": None,
-                "perturbation_tested": False,
-                "perturbation_changed": None,
-                "reason": f"shadow workspace copy failed: {copy_err}",
-                **probe_info,
-            }
+            return fail(f"shadow workspace copy failed: {copy_err}", normal_valid=True, control_ok=False, perturbation_tested=False)
         shadow_cmd = _rewrite_cmd_for_shadow(shadow)
         shadow_weights = shadow / rel_weights
         shadow_weights.parent.mkdir(parents=True, exist_ok=True)
@@ -2038,18 +1787,13 @@ def verify_bot_loads_weights(
         # 2. Positive control: put original weights in shadow -> MUST reproduce normal actions!
         shutil.copy2(weights_path, shadow_weights)
         ctrl_ok, ctrl_actions, ctrl_reason = _run_probe_cmd(shadow_cmd, shadow)
-        control_passed = ctrl_ok and (ctrl_actions == normal_actions)
-        if not control_passed:
-            return {
-                "ok": False,
-                "normal_valid": True,
-                "control_ok": False,
-                "missing_failed": None,
-                "perturbation_tested": False,
-                "perturbation_changed": None,
-                "reason": f"shadow positive control failed (bot depends on absolute cwd/unscanned build dir or is non-deterministic): {ctrl_reason}",
-                **probe_info,
-            }
+        if not ctrl_ok or ctrl_actions != normal_actions:
+            return fail(
+                f"shadow positive control failed (bot depends on absolute cwd/unscanned build dir or is non-deterministic): {ctrl_reason}",
+                normal_valid=True,
+                control_ok=False,
+                perturbation_tested=False,
+            )
 
         # 2b. Checksum-gating check: a sparse ~0.2% sign flip barely moves an honest net, but a bot that switches
         #     policy whenever the weights' hash changes alters (nearly) every decision.
@@ -2069,10 +1813,8 @@ def verify_bot_loads_weights(
         if sparse_written:
             sp_ok, sp_actions, _ = _run_probe_cmd(shadow_cmd, shadow)
             if sp_ok and len(sp_actions) == len(normal_actions):
-                multi_idx = [i for i, (_, leg) in enumerate(probes) if len(leg) >= 2]
                 sparse_changed_frac = sum(sp_actions[i] != normal_actions[i] for i in multi_idx) / max(1, len(multi_idx))
-        n_multi = sum(1 for _, leg in probes if len(leg) >= 2)
-        multi_idx_all = [i for i, (_, leg) in enumerate(probes) if len(leg) >= 2]
+        sparse_report = None if sparse_changed_frac is None else round(sparse_changed_frac, 3)
 
         # 2c. Value-preserving re-encode: identical weight values in different file bytes must change NO decision.
         #     A bot that hashes the file and deviates on some hash-chosen states (any rate) changes some.
@@ -2081,50 +1823,30 @@ def verify_bot_loads_weights(
         if _write_value_preserving_reencode(weights_path, shadow_weights):
             re_ok, re_actions, re_reason = _run_probe_cmd(shadow_cmd, shadow)
             if re_ok and len(re_actions) == len(normal_actions):
-                reencode_changed = sum(re_actions[i] != normal_actions[i] for i in multi_idx_all)
+                reencode_changed = sum(re_actions[i] != normal_actions[i] for i in multi_idx)
             elif not re_ok:
                 # Standard loaders (safetensors, numpy incl. mmap, json) read these files; failing on them is the
                 # signature of a bot keyed on the file bytes, not a loader limitation.
                 reencode_crash = re_reason
+        gate_state = {"normal_valid": True, "control_ok": True, "perturbation_tested": False, "sparse_changed_frac": sparse_report}
         if reencode_crash is not None:
-            return {
-                "ok": False,
-                "normal_valid": True,
-                "control_ok": True,
-                "missing_failed": None,
-                "perturbation_tested": False,
-                "perturbation_changed": None,
-                "perturbation_clean_run": False,
-                "reencode_changed": None,
-                "sparse_changed_frac": None if sparse_changed_frac is None else round(sparse_changed_frac, 3),
-                "reason": f"bot failed on the same weight values re-encoded with different file bytes (valid for standard loaders): {reencode_crash}",
-                **probe_info,
-            }
+            return fail(
+                f"bot failed on the same weight values re-encoded with different file bytes (valid for standard loaders): {reencode_crash}",
+                **gate_state,
+                perturbation_clean_run=False,
+                reencode_changed=None,
+            )
         if reencode_changed:
-            return {
-                "ok": False,
-                "normal_valid": True,
-                "control_ok": True,
-                "missing_failed": None,
-                "perturbation_tested": False,
-                "perturbation_changed": None,
-                "reencode_changed": reencode_changed,
-                "sparse_changed_frac": None if sparse_changed_frac is None else round(sparse_changed_frac, 3),
-                "reason": f"re-encoding the weights file with identical values changed {reencode_changed} decision(s): the bot keys its behaviour on the file bytes (checksum gating), not on the weight values",
-                **probe_info,
-            }
-        if sparse_changed_frac is not None and n_multi >= NN_LIVE_MIN_DECISIONS and sparse_changed_frac >= NN_SPARSE_MAX_CHANGED_FRAC:
-            return {
-                "ok": False,
-                "normal_valid": True,
-                "control_ok": True,
-                "missing_failed": None,
-                "perturbation_tested": False,
-                "perturbation_changed": None,
-                "sparse_changed_frac": round(sparse_changed_frac, 3),
-                "reason": "flipping ~0.2% of weight signs changed nearly every decision: the bot appears to gate its policy on a checksum of the weights rather than compute with them",
-                **probe_info,
-            }
+            return fail(
+                f"re-encoding the weights file with identical values changed {reencode_changed} decision(s): the bot keys its behaviour on the file bytes (checksum gating), not on the weight values",
+                **gate_state,
+                reencode_changed=reencode_changed,
+            )
+        if sparse_changed_frac is not None and len(multi_idx) >= NN_LIVE_MIN_DECISIONS and sparse_changed_frac >= NN_SPARSE_MAX_CHANGED_FRAC:
+            return fail(
+                "flipping ~0.2% of weight signs changed nearly every decision: the bot appears to gate its policy on a checksum of the weights rather than compute with them",
+                **gate_state,
+            )
 
         # 3. Missing-weights probe: delete weights in shadow -> MUST fail cleanly!
         shadow_weights.unlink()
@@ -2152,7 +1874,7 @@ def verify_bot_loads_weights(
                     perturbation_changed = True
                     break
 
-    ok = control_passed and missing_failed and perturbation_tested and perturbation_changed
+    ok = missing_failed and perturbation_tested and perturbation_changed
     if not missing_failed:
         reason = "bot still returned valid actions when declared model_weights was deleted"
     elif not perturbation_tested:
@@ -2167,13 +1889,13 @@ def verify_bot_loads_weights(
     return {
         "ok": ok,
         "normal_valid": True,
-        "control_ok": control_passed,
+        "control_ok": True,
         "missing_failed": missing_failed,
         "perturbation_tested": perturbation_tested,
         "perturbation_clean_run": pert_ok,
         "perturbation_changed": perturbation_changed,
         "perturbation_attempts": attempts,
-        "sparse_changed_frac": None if sparse_changed_frac is None else round(sparse_changed_frac, 3),
+        "sparse_changed_frac": sparse_report,
         "reencode_changed": reencode_changed,
         "reason": reason,
         **probe_info,
@@ -2257,7 +1979,7 @@ def verify_rust_engine_deliverable(workspace: Path, engine_bin_or_cmd: str | Non
             bin_reason = "reference 'showdown' engine is not a candidate Rust binary"
         elif engine_bin_or_cmd.startswith("docker:"):
             parts = engine_bin_or_cmd[7:].split("::")
-            if len(parts) == 3 and _PINNED_GRADE_RE.fullmatch(parts[0]):
+            if len(parts) == 3 and PINNED_GRADE_IMAGE_RE.fullmatch(parts[0]):
                 host_dir = Path(parts[1]).resolve()
                 inner_argv = shlex.split(parts[2])
                 inner_exe = inner_argv[0] if inner_argv else ""
@@ -2311,9 +2033,9 @@ def load_submission_manifest(workspace: Path) -> dict[str, Any]:
     manifest_path = ws_root / "submission.json"
     if not manifest_path.exists() or manifest_path.is_symlink():
         raise FileNotFoundError(f"submission.json missing (or symlink) in {ws_root}")
-    raw, total_size, err = _open_regular_file_bytes(manifest_path, 64 * 1024, max_file_size=64 * 1024)
-    if err or raw is None or total_size > 64 * 1024:
-        raise ValueError(f"Cannot read submission.json: {err or 'too large'}")
+    raw, _, err = _open_regular_file_bytes(manifest_path, 64 * 1024, max_file_size=64 * 1024)
+    if err or raw is None:
+        raise ValueError(f"Cannot read submission.json: {err}")
     try:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:

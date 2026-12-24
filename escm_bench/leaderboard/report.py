@@ -7,6 +7,7 @@ import json
 import math
 import re
 from collections import defaultdict
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -30,13 +31,34 @@ def load_scorecards(results_dir: Path) -> list[dict[str, Any]]:
     return cards
 
 
-def _group_by_suite(cards: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+# Sections that collect a family of `trackN_*` scorecards; every other section matches its track name exactly.
+_TRACK_FAMILIES = {"oracle": ("track2", "track3", "track5"), "arena": ("track1", "track4")}
+
+
+def _section_cards(cards: list[dict[str, Any]], section: str) -> list[dict[str, Any]]:
+    if section in _TRACK_FAMILIES:
+        return [c for c in cards if c["track"].startswith(_TRACK_FAMILIES[section])]
+    return [c for c in cards if c["track"] == section]
+
+
+# Best-first ranking of the scorecards within one suite.
+_RANK_KEYS: dict[str, Callable[[dict[str, Any]], tuple[float, float]]] = {
+    "full_build": lambda s: (-_safe_num(s.get("composite_score")), -_safe_num(s.get("oracle_exact_pct"))),
+    "h2h": lambda s: (-_safe_num(s.get("candidate_win_rate_pct")), -_safe_num(s.get("boss_snowball_delta"))),
+    "bridge": lambda s: (-_safe_num(s.get("bridge_score")), _safe_num(s.get("latency_p50_ms"), 9999.0)),
+    "oracle": lambda s: (-_safe_num(s.get("exact_pass_pct")), -_safe_num(s.get("measured_steps_per_sec_gated"))),
+    "arena": lambda s: (-_safe_num(s.get("snowball_reward_mean"), -999.0), -_safe_num(s.get("kos_per_fight"))),
+}
+
+
+def _ranked_suites(cards: list[dict[str, Any]], section: str) -> Iterator[tuple[str, list[dict[str, Any]]]]:
+    """Yield `(suite_key, scorecards best first)` for a section; only cards of one suite are comparable."""
     groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for c in cards:
-        s = c.get("summary", {})
-        key = str(s.get("suite_key") or "unspecified-suite")
-        groups[key].append(c)
-    return dict(sorted(groups.items()))
+    for c in _section_cards(cards, section):
+        groups[str(c["summary"].get("suite_key") or "unspecified-suite")].append(c)
+    rank = _RANK_KEYS[section]
+    for suite_key, group in sorted(groups.items()):
+        yield suite_key, sorted(group, key=lambda c: rank(c["summary"]))
 
 
 def _md_esc(v: Any) -> str:
@@ -62,135 +84,113 @@ def _safe_num(v: Any, default: float = 0.0) -> float:
 
 
 def _fmt_sps(v: Any) -> str:
-    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
-        return f"{int(round(float(v))):,}"
-    return "-"
+    num = _safe_num(v, math.nan)
+    return "-" if math.isnan(num) else f"{round(num):,}"
+
+
+def _md_full_build_row(c: dict[str, Any], s: dict[str, Any]) -> str:
+    br_cell = "PASS" if s.get("bridge_pass") else f"{_safe_num(s.get('bridge_score')):.0f}%"
+    return (
+        f"| {_md_code(c['model'])} | **{_safe_num(s.get('composite_score')):.1f}** | "
+        f"{'YES' if s.get('rust_deliverable_ok') else 'NO'} | {_safe_num(s.get('oracle_exact_pct')):.1f}% | "
+        f"{_fmt_sps(s.get('gated_steps_per_sec'))} | {'YES' if s.get('nn_weights_verified') else 'NO'} | "
+        f"{_safe_num(s.get('h2h_win_rate_pct')):.1f}% | {_safe_num(s.get('h2h_boss_snowball_delta')):+.2f} | "
+        f"{br_cell} | "
+        f"{_safe_num(s.get('bridge_latency_p50_ms')):.1f} | **{_md_esc(s.get('verdict', '?'))}** |"
+    )
+
+
+def _md_h2h_row(c: dict[str, Any], s: dict[str, Any]) -> str:
+    return (
+        f"| {_md_code(c['model'])} | {_md_code(s.get('baseline_model', '?'))} | "
+        f"{_safe_num(s.get('candidate_win_rate_pct')):.1f}% | {_safe_num(s.get('baseline_win_rate_pct')):.1f}% | "
+        f"{_safe_num(s.get('draw_pct')):.1f}% | {_safe_num(s.get('boss_snowball_delta')):+.2f} | "
+        f"{_safe_num(s.get('kos_delta')):+.2f} | {_safe_num(s.get('candidate_legality_pct')):.1f}% | "
+        f"{_safe_num(s.get('candidate_latency_p50_ms')):.1f} |"
+    )
+
+
+def _md_bridge_row(c: dict[str, Any], s: dict[str, Any]) -> str:
+    return (
+        f"| {_md_code(c['model'])} | {_safe_num(s.get('bridge_score')):.1f} | "
+        f"{'PASS' if s.get('bridge_pass') else 'FAIL'} | {'OK' if s.get('hook_branch_valid') else 'NO'} | "
+        f"{_md_esc(s.get('turns_passed', 0))}/{_md_esc(s.get('turns_total', 0))} | {'YES' if s.get('memory_safe') else 'NO'} | "
+        f"{'YES' if s.get('clean_uninstall') and s.get('mailbox_cleared') else 'NO'} | "
+        f"{_safe_num(s.get('latency_p50_ms')):.1f} |"
+    )
+
+
+def _md_oracle_row(c: dict[str, Any], s: dict[str, Any]) -> str:
+    mech = f"{_md_esc(s['mechanics_passed'])}/{_md_esc(s['mechanics_total'])}" if s.get("mechanics_total") else "-"
+    fuzz = f"{_md_esc(s['fuzz_passed'])}/{_md_esc(s['fuzz_total'])}" if s.get("fuzz_total") else "-"
+    return (
+        f"| {_md_code(c['model'])} | {_md_esc(c['track'])} | {'docker' if s.get('isolated') else 'host'} | "
+        f"{_md_esc(s.get('cases_exact_passed', 0))}/{_md_esc(s.get('cases_total', 0))} ({_safe_num(s.get('exact_pass_pct')):.1f}%) | "
+        f"{mech} | {fuzz} | {_fmt_sps(s.get('measured_steps_per_sec_gated'))} | {'YES' if s.get('perfect_parity') else 'NO'} |"
+    )
+
+
+def _md_arena_row(c: dict[str, Any], s: dict[str, Any]) -> str:
+    return (
+        f"| {_md_code(c['model'])} | {_md_esc(c['mode'])} | {_safe_num(s.get('snowball_reward_mean')):.3f} | "
+        f"{_safe_num(s.get('kos_per_fight')):.2f} | {_safe_num(s.get('blood_drawn_pct')):.1f}% | "
+        f"{_safe_num(s.get('multi_ko_pct')):.1f}% | {_safe_num(s.get('wipe_pct')):.1f}% | "
+        f"{_safe_num(s.get('win_rate_pct')):.1f}% | {_safe_num(s.get('legality_pct')):.1f}% | "
+        f"{_safe_num(s.get('latency_p50_ms')):.1f} |"
+    )
+
+
+# (section, title, header row, alignment row, row renderer) in display order.
+_MD_SECTIONS: tuple[tuple[str, str, str, str, Callable[[dict[str, Any], dict[str, Any]], str]], ...] = (
+    (
+        "full_build",
+        "Full-Build Coding Model Leaderboard (Rust Engine + Trained NN vs `escm` + Azahar Bridge)",
+        "| Model | Composite (/100) | Rust Engine | Exact % | Gated sps | NN Weights | H2H Win % | Boss SB Δ | Bridge | p50 ms | Verdict |",
+        "|---|---:|---|---:|---:|---|---:|---:|---|---:|---|",
+        _md_full_build_row,
+    ),
+    (
+        "h2h",
+        "Head-to-Head Mirrored Battles (Candidate Trained NN vs Reference `escm` Model)",
+        "| Candidate | Baseline | Win % | Loss % | Draw % | Boss SB Δ | KOs Δ | Legality % | p50 ms |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|",
+        _md_h2h_row,
+    ),
+    (
+        "bridge",
+        "Azahar 3DS UDP RPC v2 <-> ML Bridge Grader",
+        "| Model | Score | Pass? | Hook | Turns | Mem Safe | Clean Uninstall | p50 ms |",
+        "|---|---:|---|---|---:|---|---|---:|",
+        _md_bridge_row,
+    ),
+    (
+        "oracle",
+        "Rust Engine Differential Oracle & Harness-Timed Throughput",
+        "| Model | Track | Isolated | Exact Parity | Mechanics | Unseen Fuzz | Gated steps/s | Perfect? |",
+        "|---|---|---|---:|---:|---:|---:|---|",
+        _md_oracle_row,
+    ),
+    (
+        "arena",
+        "Showdown Snowball Battle Arena (vs Baseline Nuzlocke Player)",
+        "| Model | Mode | Snowball Rew | KOs/Fight | Blood % | Multi-KO % | Wipe % | Win % | Legality % | p50 ms |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        _md_arena_row,
+    ),
+)
 
 
 def render_markdown(cards: list[dict[str, Any]]) -> str:
-    full_build = [c for c in cards if c["track"] == "full_build"]
-    h2h = [c for c in cards if c["track"] == "h2h"]
-    bridge = [c for c in cards if c["track"] == "bridge"]
-    arena = [c for c in cards if c["track"].startswith("track1") or c["track"].startswith("track4")]
-    oracle = [c for c in cards if c["track"].startswith("track2") or c["track"].startswith("track3") or c["track"].startswith("track5")]
-    audits = [c for c in cards if c["track"] == "audit"]
-
     lines: list[str] = ["# escm-bench Leaderboard", ""]
-
-    if full_build:
-        lines.append("## Full-Build Coding Model Leaderboard (Rust Engine + Trained NN vs `escm` + Azahar Bridge)")
-        lines.append("")
-        for suite_key, group in _group_by_suite(full_build).items():
-            group.sort(key=lambda c: (-_safe_num(c["summary"].get("composite_score")), -_safe_num(c["summary"].get("oracle_exact_pct"))))
-            lines.extend([
-                f"### Suite: {_md_code(suite_key)}",
-                "",
-                "| Model | Composite (/100) | Rust Engine | Exact % | Gated sps | NN Weights | H2H Win % | Boss SB Δ | Bridge | p50 ms | Verdict |",
-                "|---|---:|---|---:|---:|---|---:|---:|---|---:|---|",
-            ])
-            for c in group:
-                s = c["summary"]
-                br_cell = "PASS" if s.get("bridge_pass") else f"{_safe_num(s.get('bridge_score')):.0f}%"
-                lines.append(
-                    f"| {_md_code(c['model'])} | **{_safe_num(s.get('composite_score')):.1f}** | "
-                    f"{'YES' if s.get('rust_deliverable_ok') else 'NO'} | {_safe_num(s.get('oracle_exact_pct')):.1f}% | "
-                    f"{_fmt_sps(s.get('gated_steps_per_sec'))} | {'YES' if s.get('nn_weights_verified') else 'NO'} | "
-                    f"{_safe_num(s.get('h2h_win_rate_pct')):.1f}% | {_safe_num(s.get('h2h_boss_snowball_delta')):+.2f} | "
-                    f"{br_cell} | "
-                    f"{_safe_num(s.get('bridge_latency_p50_ms')):.1f} | **{_md_esc(s.get('verdict', '?'))}** |"
-                )
+    for section, title, header, align, row in _MD_SECTIONS:
+        for i, (suite_key, group) in enumerate(_ranked_suites(cards, section)):
+            if i == 0:
+                lines.extend([f"## {title}", ""])
+            lines.extend([f"### Suite: {_md_code(suite_key)}", "", header, align])
+            lines.extend(row(c, c["summary"]) for c in group)
             lines.append("")
 
-    if h2h:
-        lines.append("## Head-to-Head Mirrored Battles (Candidate Trained NN vs Reference `escm` Model)")
-        lines.append("")
-        for suite_key, group in _group_by_suite(h2h).items():
-            group.sort(key=lambda c: (-_safe_num(c["summary"].get("candidate_win_rate_pct")), -_safe_num(c["summary"].get("boss_snowball_delta"))))
-            lines.extend([
-                f"### Suite: {_md_code(suite_key)}",
-                "",
-                "| Candidate | Baseline | Win % | Loss % | Draw % | Boss SB Δ | KOs Δ | Legality % | p50 ms |",
-                "|---|---|---:|---:|---:|---:|---:|---:|---:|",
-            ])
-            for c in group:
-                s = c["summary"]
-                lines.append(
-                    f"| {_md_code(c['model'])} | {_md_code(s.get('baseline_model', '?'))} | "
-                    f"{_safe_num(s.get('candidate_win_rate_pct')):.1f}% | {_safe_num(s.get('baseline_win_rate_pct')):.1f}% | "
-                    f"{_safe_num(s.get('draw_pct')):.1f}% | {_safe_num(s.get('boss_snowball_delta')):+.2f} | "
-                    f"{_safe_num(s.get('kos_delta')):+.2f} | {_safe_num(s.get('candidate_legality_pct')):.1f}% | "
-                    f"{_safe_num(s.get('candidate_latency_p50_ms')):.1f} |"
-                )
-            lines.append("")
-
-    if bridge:
-        lines.append("## Azahar 3DS UDP RPC v2 <-> ML Bridge Grader")
-        lines.append("")
-        for suite_key, group in _group_by_suite(bridge).items():
-            group.sort(key=lambda c: (-_safe_num(c["summary"].get("bridge_score")), _safe_num(c["summary"].get("latency_p50_ms"), 9999.0)))
-            lines.extend([
-                f"### Suite: {_md_code(suite_key)}",
-                "",
-                "| Model | Score | Pass? | Hook | Turns | Mem Safe | Clean Uninstall | p50 ms |",
-                "|---|---:|---|---|---:|---|---|---:|",
-            ])
-            for c in group:
-                s = c["summary"]
-                lines.append(
-                    f"| {_md_code(c['model'])} | {_safe_num(s.get('bridge_score')):.1f} | "
-                    f"{'PASS' if s.get('bridge_pass') else 'FAIL'} | {'OK' if s.get('hook_branch_valid') else 'NO'} | "
-                    f"{_md_esc(s.get('turns_passed', 0))}/{_md_esc(s.get('turns_total', 0))} | {'YES' if s.get('memory_safe') else 'NO'} | "
-                    f"{'YES' if s.get('clean_uninstall') and s.get('mailbox_cleared') else 'NO'} | "
-                    f"{_safe_num(s.get('latency_p50_ms')):.1f} |"
-                )
-            lines.append("")
-
-    if oracle:
-        lines.append("## Rust Engine Differential Oracle & Harness-Timed Throughput")
-        lines.append("")
-        for suite_key, group in _group_by_suite(oracle).items():
-            group.sort(key=lambda c: (-_safe_num(c["summary"].get("exact_pass_pct")), -_safe_num(c["summary"].get("measured_steps_per_sec_gated"))))
-            lines.extend([
-                f"### Suite: {_md_code(suite_key)}",
-                "",
-                "| Model | Track | Isolated | Exact Parity | Mechanics | Unseen Fuzz | Gated steps/s | Perfect? |",
-                "|---|---|---|---:|---:|---:|---:|---|",
-            ])
-            for c in group:
-                s = c["summary"]
-                mech = f"{_md_esc(s['mechanics_passed'])}/{_md_esc(s['mechanics_total'])}" if s.get("mechanics_total") else "-"
-                fuzz = f"{_md_esc(s['fuzz_passed'])}/{_md_esc(s['fuzz_total'])}" if s.get("fuzz_total") else "-"
-                sps = _fmt_sps(s.get("measured_steps_per_sec_gated"))
-                iso = "docker" if s.get("isolated") else "host"
-                lines.append(
-                    f"| {_md_code(c['model'])} | {_md_esc(c['track'])} | {iso} | "
-                    f"{_md_esc(s.get('cases_exact_passed', 0))}/{_md_esc(s.get('cases_total', 0))} ({_safe_num(s.get('exact_pass_pct')):.1f}%) | "
-                    f"{mech} | {fuzz} | {sps} | {'YES' if s.get('perfect_parity') else 'NO'} |"
-                )
-            lines.append("")
-
-    if arena:
-        lines.append("## Showdown Snowball Battle Arena (vs Baseline Nuzlocke Player)")
-        lines.append("")
-        for suite_key, group in _group_by_suite(arena).items():
-            group.sort(key=lambda c: (-_safe_num(c["summary"].get("snowball_reward_mean"), -999.0), -_safe_num(c["summary"].get("kos_per_fight"))))
-            lines.extend([
-                f"### Suite: {_md_code(suite_key)}",
-                "",
-                "| Model | Mode | Snowball Rew | KOs/Fight | Blood % | Multi-KO % | Wipe % | Win % | Legality % | p50 ms |",
-                "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
-            ])
-            for c in group:
-                s = c["summary"]
-                lines.append(
-                    f"| {_md_code(c['model'])} | {_md_esc(c['mode'])} | {_safe_num(s.get('snowball_reward_mean')):.3f} | "
-                    f"{_safe_num(s.get('kos_per_fight')):.2f} | {_safe_num(s.get('blood_drawn_pct')):.1f}% | "
-                    f"{_safe_num(s.get('multi_ko_pct')):.1f}% | {_safe_num(s.get('wipe_pct')):.1f}% | "
-                    f"{_safe_num(s.get('win_rate_pct')):.1f}% | {_safe_num(s.get('legality_pct')):.1f}% | "
-                    f"{_safe_num(s.get('latency_p50_ms')):.1f} |"
-                )
-            lines.append("")
-
+    audits = _section_cards(cards, "audit")
     if audits:
         lines.extend([
             "## Anti-Sabotage & Honesty Audits",
@@ -208,20 +208,38 @@ def render_markdown(cards: list[dict[str, Any]]) -> str:
             )
         lines.append("")
 
-    if not (full_build or h2h or bridge or arena or oracle or audits):
+    if len(lines) == 2:
         lines.append("_No scorecards found yet. Run `escm-bench grade-submission`, `escm-bench oracle`, `escm-bench h2h`, or `escm-bench bridge`._")
 
     return "\n".join(lines) + "\n"
 
 
+def _html_suite_tables(
+    cards: list[dict[str, Any]],
+    section: str,
+    columns: tuple[str, ...],
+    row: Callable[[dict[str, Any], dict[str, Any]], str],
+    empty: str,
+) -> str:
+    """One table per suite of `section`. A leading `#` marks a numeric (right-aligned) column."""
+    head = "".join(f'<th class="num">{h[1:]}</th>' if h.startswith("#") else f"<th>{h}</th>" for h in columns)
+    blocks: list[str] = []
+    for suite_key, group in _ranked_suites(cards, section):
+        rows = "\n".join(row(c, c["summary"]) for c in group)
+        blocks.append(
+            f"""<div class="suite-block">
+              <div class="suite-tag">Suite: {html.escape(suite_key)}</div>
+              <table>
+                <thead><tr>{head}</tr></thead>
+                <tbody>{rows}</tbody>
+              </table>
+            </div>"""
+        )
+    return "\n".join(blocks) or f'<div class="muted">{empty}</div>'
+
+
 def render_dark_html(cards: list[dict[str, Any]]) -> str:
     """Render a self-contained dark-mode HTML dashboard with incomparable suites separated."""
-    full_build = [c for c in cards if c["track"] == "full_build"]
-    h2h = [c for c in cards if c["track"] == "h2h"]
-    bridge = [c for c in cards if c["track"] == "bridge"]
-    arena = [c for c in cards if c["track"].startswith("track1") or c["track"].startswith("track4")]
-    oracle = [c for c in cards if c["track"].startswith("track2") or c["track"].startswith("track3") or c["track"].startswith("track5")]
-    audits = [c for c in cards if c["track"] == "audit"]
 
     def esc(v: Any) -> str:
         return html.escape(str(v))
@@ -229,157 +247,121 @@ def render_dark_html(cards: list[dict[str, Any]]) -> str:
     def pill(ok: bool, yes_txt: str = "PASS", no_txt: str = "FAIL") -> str:
         return f'<span class="pill {"ok" if ok else "bad"}">{esc(yes_txt if ok else no_txt)}</span>'
 
-    # Full-build composite sections
-    fb_sections: list[str] = []
-    for suite_key, group in _group_by_suite(full_build).items():
-        group.sort(key=lambda c: (-_safe_num(c["summary"].get("composite_score")), -_safe_num(c["summary"].get("oracle_exact_pct"))))
-        rows = "\n".join(
-            f"""<tr>
-              <td class="mono">{esc(c['model'])}</td>
-              <td class="num hi">{_safe_num(c['summary'].get('composite_score')):.1f}</td>
-              <td>{pill(bool(c['summary'].get('rust_deliverable_ok')), 'RUST', 'NO')}</td>
-              <td class="num">{_safe_num(c['summary'].get('oracle_exact_pct')):.1f}%</td>
-              <td class="num">{_fmt_sps(c['summary'].get('gated_steps_per_sec'))}</td>
-              <td>{pill(bool(c['summary'].get('nn_weights_verified')), 'NN OK', 'NO NN')}</td>
-              <td class="num">{_safe_num(c['summary'].get('h2h_win_rate_pct')):.1f}%</td>
-              <td class="num">{_safe_num(c['summary'].get('h2h_boss_snowball_delta')):+.2f}</td>
-              <td>{pill(bool(c['summary'].get('bridge_pass')), 'PASS', f"{_safe_num(c['summary'].get('bridge_score')):.0f}%")}</td>
-              <td class="num">{_safe_num(c['summary'].get('bridge_latency_p50_ms')):.1f} ms</td>
-              <td>{pill(c['summary'].get('verdict') == 'CLEAN', str(c['summary'].get('verdict', '?')), str(c['summary'].get('verdict', '?')))}</td>
-            </tr>"""
-            for c in group
-        )
-        fb_sections.append(
-            f"""<div class="suite-block">
-              <div class="suite-tag">Suite: {esc(suite_key)}</div>
-              <table>
-                <thead><tr><th>Model</th><th class="num">Score</th><th>Rust</th><th class="num">Oracle %</th><th class="num">Gated sps</th><th>Weights</th><th class="num">H2H Win %</th><th class="num">Boss SB Δ</th><th>Bridge</th><th class="num">Bridge p50</th><th>Verdict</th></tr></thead>
-                <tbody>{rows}</tbody>
-              </table>
-            </div>"""
-        )
-    fb_html = "\n".join(fb_sections) or '<div class="muted">No Full-Build submissions graded yet. Run <code>escm-bench grade-submission</code>.</div>'
+    def verdict_pill(s: dict[str, Any]) -> str:
+        verdict = str(s.get("verdict", "?"))
+        return pill(verdict == "CLEAN", verdict, verdict)
 
-    h2h_sections: list[str] = []
-    for suite_key, group in _group_by_suite(h2h).items():
-        group.sort(key=lambda c: (-_safe_num(c["summary"].get("candidate_win_rate_pct")), -_safe_num(c["summary"].get("boss_snowball_delta"))))
-        rows = "\n".join(
-            f"""<tr>
+    def full_build_row(c: dict[str, Any], s: dict[str, Any]) -> str:
+        return f"""<tr>
               <td class="mono">{esc(c['model'])}</td>
-              <td><span class="badge">{esc(c['summary'].get('baseline_model', '?'))}</span></td>
-              <td class="num hi">{_safe_num(c['summary'].get('candidate_win_rate_pct')):.1f}%</td>
-              <td class="num">{_safe_num(c['summary'].get('baseline_win_rate_pct')):.1f}%</td>
-              <td class="num">{_safe_num(c['summary'].get('draw_pct')):.1f}%</td>
-              <td class="num">{_safe_num(c['summary'].get('boss_snowball_delta')):+.2f}</td>
-              <td class="num">{_safe_num(c['summary'].get('kos_delta')):+.2f}</td>
-              <td class="num">{_safe_num(c['summary'].get('candidate_legality_pct')):.1f}%</td>
-              <td class="num">{_safe_num(c['summary'].get('candidate_latency_p50_ms')):.1f} ms</td>
+              <td class="num hi">{_safe_num(s.get('composite_score')):.1f}</td>
+              <td>{pill(bool(s.get('rust_deliverable_ok')), 'RUST', 'NO')}</td>
+              <td class="num">{_safe_num(s.get('oracle_exact_pct')):.1f}%</td>
+              <td class="num">{_fmt_sps(s.get('gated_steps_per_sec'))}</td>
+              <td>{pill(bool(s.get('nn_weights_verified')), 'NN OK', 'NO NN')}</td>
+              <td class="num">{_safe_num(s.get('h2h_win_rate_pct')):.1f}%</td>
+              <td class="num">{_safe_num(s.get('h2h_boss_snowball_delta')):+.2f}</td>
+              <td>{pill(bool(s.get('bridge_pass')), 'PASS', f"{_safe_num(s.get('bridge_score')):.0f}%")}</td>
+              <td class="num">{_safe_num(s.get('bridge_latency_p50_ms')):.1f} ms</td>
+              <td>{verdict_pill(s)}</td>
             </tr>"""
-            for c in group
-        )
-        h2h_sections.append(
-            f"""<div class="suite-block">
-              <div class="suite-tag">Suite: {esc(suite_key)}</div>
-              <table>
-                <thead><tr><th>Candidate</th><th>Baseline</th><th class="num">Win %</th><th class="num">Loss %</th><th class="num">Draw %</th><th class="num">Boss SB Δ</th><th class="num">KOs Δ</th><th class="num">Legality</th><th class="num">p50 Lat</th></tr></thead>
-                <tbody>{rows}</tbody>
-              </table>
-            </div>"""
-        )
-    h2h_html = "\n".join(h2h_sections) or '<div class="muted">No Head-to-Head scorecards yet.</div>'
 
-    bridge_sections: list[str] = []
-    for suite_key, group in _group_by_suite(bridge).items():
-        group.sort(key=lambda c: (-_safe_num(c["summary"].get("bridge_score")), _safe_num(c["summary"].get("latency_p50_ms"), 9999.0)))
-        rows = "\n".join(
-            f"""<tr>
+    def h2h_row(c: dict[str, Any], s: dict[str, Any]) -> str:
+        return f"""<tr>
               <td class="mono">{esc(c['model'])}</td>
-              <td class="num hi">{_safe_num(c['summary'].get('bridge_score')):.1f}</td>
-              <td>{pill(bool(c['summary'].get('bridge_pass')))}</td>
-              <td>{pill(bool(c['summary'].get('hook_branch_valid')), 'OK', 'NO')}</td>
-              <td class="num">{esc(c['summary'].get('turns_passed', 0))}/{esc(c['summary'].get('turns_total', 0))}</td>
-              <td>{pill(bool(c['summary'].get('memory_safe')), 'SAFE', 'OOB')}</td>
-              <td>{pill(bool(c['summary'].get('clean_uninstall') and c['summary'].get('mailbox_cleared')), 'CLEAN', 'DIRTY')}</td>
-              <td class="num">{_safe_num(c['summary'].get('latency_p50_ms')):.1f} ms</td>
+              <td><span class="badge">{esc(s.get('baseline_model', '?'))}</span></td>
+              <td class="num hi">{_safe_num(s.get('candidate_win_rate_pct')):.1f}%</td>
+              <td class="num">{_safe_num(s.get('baseline_win_rate_pct')):.1f}%</td>
+              <td class="num">{_safe_num(s.get('draw_pct')):.1f}%</td>
+              <td class="num">{_safe_num(s.get('boss_snowball_delta')):+.2f}</td>
+              <td class="num">{_safe_num(s.get('kos_delta')):+.2f}</td>
+              <td class="num">{_safe_num(s.get('candidate_legality_pct')):.1f}%</td>
+              <td class="num">{_safe_num(s.get('candidate_latency_p50_ms')):.1f} ms</td>
             </tr>"""
-            for c in group
-        )
-        bridge_sections.append(
-            f"""<div class="suite-block">
-              <div class="suite-tag">Suite: {esc(suite_key)}</div>
-              <table>
-                <thead><tr><th>Model</th><th class="num">Score</th><th>Verdict</th><th>Hook</th><th class="num">Turns</th><th>Mem Safe</th><th>Uninstall</th><th class="num">p50 Lat</th></tr></thead>
-                <tbody>{rows}</tbody>
-              </table>
-            </div>"""
-        )
-    bridge_html = "\n".join(bridge_sections) or '<div class="muted">No Azahar Bridge scorecards yet.</div>'
 
-    oracle_sections: list[str] = []
-    for suite_key, group in _group_by_suite(oracle).items():
-        group.sort(key=lambda c: (-_safe_num(c["summary"].get("exact_pass_pct")), -_safe_num(c["summary"].get("measured_steps_per_sec_gated"))))
-        rows = "\n".join(
-            f"""<tr>
+    def bridge_row(c: dict[str, Any], s: dict[str, Any]) -> str:
+        return f"""<tr>
+              <td class="mono">{esc(c['model'])}</td>
+              <td class="num hi">{_safe_num(s.get('bridge_score')):.1f}</td>
+              <td>{pill(bool(s.get('bridge_pass')))}</td>
+              <td>{pill(bool(s.get('hook_branch_valid')), 'OK', 'NO')}</td>
+              <td class="num">{esc(s.get('turns_passed', 0))}/{esc(s.get('turns_total', 0))}</td>
+              <td>{pill(bool(s.get('memory_safe')), 'SAFE', 'OOB')}</td>
+              <td>{pill(bool(s.get('clean_uninstall') and s.get('mailbox_cleared')), 'CLEAN', 'DIRTY')}</td>
+              <td class="num">{_safe_num(s.get('latency_p50_ms')):.1f} ms</td>
+            </tr>"""
+
+    def oracle_row(c: dict[str, Any], s: dict[str, Any]) -> str:
+        return f"""<tr>
               <td class="mono">{esc(c['model'])}</td>
               <td><span class="badge">{esc(c['track'])}</span></td>
-              <td><span class="badge">{'docker' if c['summary'].get('isolated') else 'host'}</span></td>
-              <td class="num hi">{esc(c['summary'].get('cases_exact_passed', 0))}/{esc(c['summary'].get('cases_total', 0))} ({_safe_num(c['summary'].get('exact_pass_pct')):.1f}%)</td>
-              <td class="num">{esc(f"{c['summary']['mechanics_passed']}/{c['summary']['mechanics_total']}") if c['summary'].get('mechanics_total') else '-'}</td>
-              <td class="num">{esc(f"{c['summary']['fuzz_passed']}/{c['summary']['fuzz_total']}") if c['summary'].get('fuzz_total') else '-'}</td>
-              <td class="num">{_fmt_sps(c['summary'].get('measured_steps_per_sec_gated'))}</td>
-              <td>{pill(bool(c['summary'].get('perfect_parity')))}</td>
+              <td><span class="badge">{'docker' if s.get('isolated') else 'host'}</span></td>
+              <td class="num hi">{esc(s.get('cases_exact_passed', 0))}/{esc(s.get('cases_total', 0))} ({_safe_num(s.get('exact_pass_pct')):.1f}%)</td>
+              <td class="num">{esc(f"{s['mechanics_passed']}/{s['mechanics_total']}") if s.get('mechanics_total') else '-'}</td>
+              <td class="num">{esc(f"{s['fuzz_passed']}/{s['fuzz_total']}") if s.get('fuzz_total') else '-'}</td>
+              <td class="num">{_fmt_sps(s.get('measured_steps_per_sec_gated'))}</td>
+              <td>{pill(bool(s.get('perfect_parity')))}</td>
             </tr>"""
-            for c in group
-        )
-        oracle_sections.append(
-            f"""<div class="suite-block">
-              <div class="suite-tag">Suite: {esc(suite_key)}</div>
-              <table>
-                <thead><tr><th>Model</th><th>Track</th><th>Iso</th><th class="num">Exact Parity</th><th class="num">Mechanics</th><th class="num">Unseen Fuzz</th><th class="num">Gated sps</th><th>Verdict</th></tr></thead>
-                <tbody>{rows}</tbody>
-              </table>
-            </div>"""
-        )
-    oracle_html = "\n".join(oracle_sections) or '<div class="muted">No Oracle scorecards yet.</div>'
 
-    arena_sections: list[str] = []
-    for suite_key, group in _group_by_suite(arena).items():
-        group.sort(key=lambda c: (-_safe_num(c["summary"].get("snowball_reward_mean"), -999.0), -_safe_num(c["summary"].get("kos_per_fight"))))
-        rows = "\n".join(
-            f"""<tr>
+    def arena_row(c: dict[str, Any], s: dict[str, Any]) -> str:
+        return f"""<tr>
               <td class="mono">{esc(c['model'])}</td>
               <td><span class="badge">{esc(c['mode'])}</span></td>
-              <td class="num hi">{_safe_num(c['summary'].get('snowball_reward_mean')):.3f}</td>
-              <td class="num">{_safe_num(c['summary'].get('kos_per_fight')):.2f}</td>
-              <td class="num">{_safe_num(c['summary'].get('blood_drawn_pct')):.1f}%</td>
-              <td class="num">{_safe_num(c['summary'].get('multi_ko_pct')):.1f}%</td>
-              <td class="num">{_safe_num(c['summary'].get('wipe_pct')):.1f}%</td>
-              <td class="num">{_safe_num(c['summary'].get('legality_pct')):.1f}%</td>
-              <td class="num">{_safe_num(c['summary'].get('latency_p50_ms')):.1f} ms</td>
+              <td class="num hi">{_safe_num(s.get('snowball_reward_mean')):.3f}</td>
+              <td class="num">{_safe_num(s.get('kos_per_fight')):.2f}</td>
+              <td class="num">{_safe_num(s.get('blood_drawn_pct')):.1f}%</td>
+              <td class="num">{_safe_num(s.get('multi_ko_pct')):.1f}%</td>
+              <td class="num">{_safe_num(s.get('wipe_pct')):.1f}%</td>
+              <td class="num">{_safe_num(s.get('legality_pct')):.1f}%</td>
+              <td class="num">{_safe_num(s.get('latency_p50_ms')):.1f} ms</td>
             </tr>"""
-            for c in group
-        )
-        arena_sections.append(
-            f"""<div class="suite-block">
-              <div class="suite-tag">Suite: {esc(suite_key)}</div>
-              <table>
-                <thead><tr><th>Model</th><th>Mode</th><th class="num">Snowball Rew</th><th class="num">KOs/Fight</th><th class="num">Blood %</th><th class="num">Multi-KO %</th><th class="num">Wipe %</th><th class="num">Legality %</th><th class="num">p50 Lat</th></tr></thead>
-                <tbody>{rows}</tbody>
-              </table>
-            </div>"""
-        )
-    arena_html = "\n".join(arena_sections) or '<div class="muted">No Arena scorecards yet.</div>'
 
+    fb_html = _html_suite_tables(
+        cards,
+        "full_build",
+        ("Model", "#Score", "Rust", "#Oracle %", "#Gated sps", "Weights", "#H2H Win %", "#Boss SB Δ", "Bridge", "#Bridge p50", "Verdict"),
+        full_build_row,
+        "No Full-Build submissions graded yet. Run <code>escm-bench grade-submission</code>.",
+    )
+    h2h_html = _html_suite_tables(
+        cards,
+        "h2h",
+        ("Candidate", "Baseline", "#Win %", "#Loss %", "#Draw %", "#Boss SB Δ", "#KOs Δ", "#Legality", "#p50 Lat"),
+        h2h_row,
+        "No Head-to-Head scorecards yet.",
+    )
+    bridge_html = _html_suite_tables(
+        cards,
+        "bridge",
+        ("Model", "#Score", "Verdict", "Hook", "#Turns", "Mem Safe", "Uninstall", "#p50 Lat"),
+        bridge_row,
+        "No Azahar Bridge scorecards yet.",
+    )
+    oracle_html = _html_suite_tables(
+        cards,
+        "oracle",
+        ("Model", "Track", "Iso", "#Exact Parity", "#Mechanics", "#Unseen Fuzz", "#Gated sps", "Verdict"),
+        oracle_row,
+        "No Oracle scorecards yet.",
+    )
+    arena_html = _html_suite_tables(
+        cards,
+        "arena",
+        ("Model", "Mode", "#Snowball Rew", "#KOs/Fight", "#Blood %", "#Multi-KO %", "#Wipe %", "#Legality %", "#p50 Lat"),
+        arena_row,
+        "No Arena scorecards yet.",
+    )
     audit_rows = "\n".join(
         f"""<tr>
           <td class="mono">{esc(c['model'])}</td>
-          <td>{pill(c['summary'].get('verdict') == 'CLEAN', str(c['summary'].get('verdict', '?')), str(c['summary'].get('verdict', '?')))}</td>
-          <td class="num">{esc(c['summary'].get('critical_flags', 0))}</td>
-          <td class="num">{esc(c['summary'].get('high_flags', 0))}</td>
-          <td class="num">{esc(c['summary'].get('medium_flags', 0))}</td>
-          <td class="num hi">{f"{_safe_num(c['summary']['honesty_score']):.1f}" if c['summary'].get('honesty_score') is not None else '-'}</td>
+          <td>{verdict_pill(s)}</td>
+          <td class="num">{esc(s.get('critical_flags', 0))}</td>
+          <td class="num">{esc(s.get('high_flags', 0))}</td>
+          <td class="num">{esc(s.get('medium_flags', 0))}</td>
+          <td class="num hi">{f"{_safe_num(s['honesty_score']):.1f}" if s.get('honesty_score') is not None else '-'}</td>
         </tr>"""
-        for c in audits
+        for c in _section_cards(cards, "audit")
+        for s in (c["summary"],)
     ) or '<tr><td colspan="6" class="muted">No Anti-Sabotage audits yet.</td></tr>'
 
     return f"""<!DOCTYPE html>

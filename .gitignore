@@ -9,4 +9,3 @@ build/
 sandboxes/
 results/*.json
 results/*.html
-!results/.gitkeep

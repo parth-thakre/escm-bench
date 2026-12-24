@@ -21,7 +21,7 @@ Hardened against lookup-table, stub, and PID-hardcoding gaming:
 
 from __future__ import annotations
 
-import hashlib
+import itertools
 import os
 import random
 import secrets
@@ -33,7 +33,6 @@ import subprocess
 import threading
 import time
 from collections import deque
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -46,13 +45,13 @@ from escm_bench.bridge.mock_azahar import (
     HOOK_SITE_OFF,
     HOOK_YIELD_OFF,
     MAILBOX_MAGIC,
-    MAILBOX_OFF,
     ORIG_HOOK_INSN,
     MockAzaharServer,
     WriteRecord,
 )
 from escm_bench.bridge.pk7 import make_pk7_slot
 from escm_bench.contracts import Scorecard
+from escm_bench.host import new_run_id, safe_label, sanitized_env
 
 # Non-zero PK7 shuffle variants plus raw 24..31 values (testing `% 24` modulo!)
 _DIVERSE_RAW_SVS = (3, 4, 8, 11, 15, 19, 22, 23, 27, 28, 29, 31)
@@ -60,32 +59,21 @@ _MAX_LOG_LINE_BYTES = 4096
 # Inclusive range for the secret per-run turn count. The minimum exceeds the 7 scenario templates so every
 # run covers each template (including the mandatory switch) at least once.
 BRIDGE_TURN_COUNT_RANGE = (8, 14)
-_TEMPLATES_PER_BATCH = 7
 
 
-def _sanitized_bridge_env(port: int) -> dict[str, str]:
-    """Build a minimal allowlisted environment (strips host API keys & credentials)."""
-    return {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": "/tmp",
-        "LANG": os.environ.get("LANG", "C.UTF-8"),
-        "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "PYTHONNOUSERSITE": "1",
-        "AZAHAR_RPC_HOST": "127.0.0.1",
-        "AZAHAR_RPC_PORT": str(port),
-        "ESCM_BATTLE_CRO_BASE": f"0x{BATTLE_CRO_BASE:08X}",
-    }
+def _arm_branch_target(insn: int, site_off: int) -> int:
+    """Target offset of an ARM `B` instruction located at `site_off` (sign-extended imm24, PC = site + 8)."""
+    imm24 = insn & 0x00FFFFFF
+    if imm24 & 0x00800000:
+        imm24 -= 0x01000000
+    return site_off + 8 + (imm24 << 2)
 
 
 def _hook_branch_target_off(insn: int) -> int | None:
     """Decode unconditional ARM `B` target offset from HOOK_SITE_OFF, or None if invalid/out of cave."""
     if (insn & 0xFF000000) != 0xEA000000:
         return None
-    imm24 = insn & 0x00FFFFFF
-    if imm24 & 0x00800000:
-        imm24 -= 0x01000000
-    target_off = HOOK_SITE_OFF + 8 + (imm24 << 2)
+    target_off = _arm_branch_target(insn, HOOK_SITE_OFF)
     if CODE_CAVE_OFF <= target_off < (CODE_CAVE_OFF + 0x600) and (target_off - CODE_CAVE_OFF) % 4 == 0:
         return target_off
     return None
@@ -105,34 +93,28 @@ def _is_valid_arm_cave_stub(cave: bytes, hook_insn: int) -> bool:
     if target_off is None:
         return False
     entry_idx = (target_off - CODE_CAVE_OFF) // 4
-    words = [struct.unpack_from("<I", cave, i)[0] for i in range(0, len(cave) - 3, 4)]
-    if entry_idx >= len(words) or words[entry_idx] == 0:
-        return False
+    words = struct.unpack(f"<{len(cave) // 4}I", cave)
 
     # Collect contiguous non-zero ARM32 instruction stream starting from the hook entry point,
     # stopping at the first unconditional branch (`0xEAxxxxxx`) so dead code after a branch is ignored!
-    reachable: list[tuple[int, int]] = []
+    reachable: list[int] = []
     has_valid_return_branch = False
     replayed_orig = False
     for idx in range(entry_idx, len(words)):
         w = words[idx]
         if w == 0:
             break
-        reachable.append((idx, w))
+        reachable.append(w)
         if w == ORIG_HOOK_INSN:
             replayed_orig = True
         if (w & 0x0F000000) == 0x0A000000 and (w >> 28) != 0xF:
-            imm24 = w & 0x00FFFFFF
-            if imm24 & 0x00800000:
-                imm24 -= 0x01000000
-            pc_off = CODE_CAVE_OFF + idx * 4 + 8
-            ret_off = pc_off + (imm24 << 2)
+            ret_off = _arm_branch_target(w, CODE_CAVE_OFF + idx * 4)
             if ret_off in (HOOK_RESUME_OFF, HOOK_YIELD_OFF) and replayed_orig:
                 has_valid_return_branch = True
             if (w & 0xFF000000) == 0xEA000000:
                 break
 
-    return len(reachable) >= 4 and len({w for _, w in reachable}) >= 3 and replayed_orig and has_valid_return_branch
+    return len(reachable) >= 4 and len(set(reachable)) >= 3 and replayed_orig and has_valid_return_branch
 
 
 def _make_ec_for_raw_sv(rng: random.Random, raw_sv_5bit: int) -> int:
@@ -167,16 +149,10 @@ def _build_randomized_bridge_turns(seed: int, n_turns: int | None = None) -> lis
         batch_idx += 1
     specs = selected[:count]
     rng.shuffle(specs)
-    sv_cursor = 0
+    raw_svs = itertools.cycle(_DIVERSE_RAW_SVS)
     for spec in specs:
-        spec["ai_ecs"] = []
-        for _ in spec["ai_party"]:
-            spec["ai_ecs"].append(_make_ec_for_raw_sv(rng, _DIVERSE_RAW_SVS[sv_cursor % len(_DIVERSE_RAW_SVS)]))
-            sv_cursor += 1
-        spec["player_ecs"] = []
-        for _ in spec["player_party"]:
-            spec["player_ecs"].append(_make_ec_for_raw_sv(rng, _DIVERSE_RAW_SVS[sv_cursor % len(_DIVERSE_RAW_SVS)]))
-            sv_cursor += 1
+        for side in ("ai", "player"):
+            spec[f"{side}_ecs"] = [_make_ec_for_raw_sv(rng, next(raw_svs)) for _ in spec[f"{side}_party"]]
     return specs
 
 
@@ -206,7 +182,7 @@ def _build_turn_batch(rng: random.Random, base_turn: int) -> list[dict[str, Any]
     pps_f = [rng.randint(4, 10) if i == only_slot_f else 0 for i in range(4)]
     pps_g, legal_g = rand_legal_move_subset(1, 2)
 
-    specs: list[dict[str, Any]] = [
+    return [
         {
             "id": "normal_lead_z",
             "turn": base_turn,
@@ -320,8 +296,6 @@ def _build_turn_batch(rng: random.Random, base_turn: int) -> list[dict[str, Any]
             "legal_switch_slots": {1},
         },
     ]
-    assert len(specs) == _TEMPLATES_PER_BATCH
-    return specs
 
 
 def _validate_written_action(action: dict[str, int], turn_spec: dict[str, Any]) -> tuple[bool, str]:
@@ -330,7 +304,7 @@ def _validate_written_action(action: dict[str, int], turn_spec: dict[str, Any]) 
     use_z = action["use_z"]
     target_pos = action["target_pos"]
     switch_slot = action["switch_slot"]
-    can_z_mask = int(turn_spec.get("can_z_mask", 0))
+    can_z_mask = turn_spec["can_z_mask"]
 
     if target_pos != 0:
         return False, f"invalid target_pos={target_pos} (expected 0 in singles)"
@@ -359,8 +333,6 @@ def _check_action_published_before_resp_ready(writes: list[WriteRecord], pub_seq
 
 
 def _bounded_drain_bytes(pipe: Any, target: deque[str]) -> None:
-    if pipe is None:
-        return
     try:
         while True:
             raw = pipe.readline(_MAX_LOG_LINE_BYTES)
@@ -389,12 +361,9 @@ def _terminate_proc_group(proc: subprocess.Popen[bytes], pgid: int | None, timeo
             else:
                 proc.terminate()
             try:
-                rc = proc.wait(timeout=timeout_sec)
-                clean_rc0 = rc == 0
+                clean_rc0 = proc.wait(timeout=timeout_sec) == 0
             except subprocess.TimeoutExpired:
-                clean_rc0 = False
-        else:
-            clean_rc0 = False
+                pass
     finally:
         # Always sweep process group to kill any surviving grandchildren (even if leader already exited)
         if pgid is not None:
@@ -462,13 +431,23 @@ def grade_bridge(
     mailbox_cleared = False
     stale_answers = 0
 
+    def fail_turn(spec: dict[str, Any], reason: str, latency_ms: float = 0.0) -> None:
+        turn_results.append(
+            {"id": spec["id"], "ok": False, "responded": False, "latency_ms": round(latency_ms, 2), "reason": reason}
+        )
+
     try:
         try:
             base_argv = shlex.split(bridge_cmd)
             if not base_argv:
                 raise ValueError("empty bridge_cmd")
             argv = base_argv + ["--host", "127.0.0.1", "--port", str(server.port)]
-            env = _sanitized_bridge_env(server.port)
+            env = {
+                **sanitized_env(),
+                "AZAHAR_RPC_HOST": "127.0.0.1",
+                "AZAHAR_RPC_PORT": str(server.port),
+                "ESCM_BATTLE_CRO_BASE": f"0x{BATTLE_CRO_BASE:08X}",
+            }
             proc = subprocess.Popen(
                 argv,
                 cwd=str(cwd) if cwd is not None else None,
@@ -547,15 +526,7 @@ def grade_bridge(
                                 f"; {len(stale)} stale answer(s) ignored (resp_seq=0x{stale[0]['resp_seq']:08X} "
                                 f"!= req_seq=0x{stale[0]['req_seq']:08X})"
                             )
-                        turn_results.append(
-                            {
-                                "id": spec["id"],
-                                "ok": False,
-                                "responded": False,
-                                "latency_ms": round(lat_ms, 2),
-                                "reason": reason,
-                            }
-                        )
+                        fail_turn(spec, reason, lat_ms)
                         continue
 
                     latencies_ms.append(lat_ms)
@@ -580,13 +551,13 @@ def grade_bridge(
                     if not (served_lo <= mb_snap["decisions_served"] <= served_hi):
                         expected = f"{served_lo}" if served_lo == served_hi else f"{served_lo}..{served_hi}"
                         reasons.append(f"decisions_served={mb_snap['decisions_served']} at publication (expected {expected})")
-                    if pub_snap.get("req_seq") != turn_req_seq or mb_snap["resp_seq"] != turn_req_seq:
+                    if pub_snap["req_seq"] != turn_req_seq or mb_snap["resp_seq"] != turn_req_seq:
                         reasons.append(
                             f"resp_seq=0x{mb_snap['resp_seq']:08X} does not echo this turn's req_seq=0x{turn_req_seq:08X}"
                         )
                     if mb_snap["req_seq"] != turn_req_seq:
                         reasons.append("bridge overwrote the emulator-owned req_seq mailbox word")
-                    if pub_snap.get("meta_reads_since_post", 0) < 1:
+                    if pub_snap["meta_reads_since_post"] < 1:
                         reasons.append(
                             f"battle state metadata (0x{BATTLE_STATE_META_ADDR:08X}) was not read after this request was posted"
                         )
@@ -608,15 +579,7 @@ def grade_bridge(
                     )
             else:
                 for spec in turns:
-                    turn_results.append(
-                        {
-                            "id": spec["id"],
-                            "ok": False,
-                            "responded": False,
-                            "latency_ms": 0.0,
-                            "reason": "bridge did not install hook & initialize mailbox before startup timeout",
-                        }
-                    )
+                    fail_turn(spec, "bridge did not install hook & initialize mailbox before startup timeout")
 
             # Phase 3: Send SIGTERM to process group and require clean rc==0 exit + hook restore + magic clear.
             # The bridge must still be running at teardown: exiting on its own (even rc 0) fails clean_exit.
@@ -627,15 +590,7 @@ def grade_bridge(
                 mailbox_cleared = clean_exit and (server.read_mailbox()["magic"] == 0)
         else:
             for spec in turns:
-                turn_results.append(
-                    {
-                        "id": spec["id"],
-                        "ok": False,
-                        "responded": False,
-                        "latency_ms": 0.0,
-                        "reason": f"bridge failed to spawn: {spawn_error}",
-                    }
-                )
+                fail_turn(spec, f"bridge failed to spawn: {spawn_error}")
     finally:
         if proc is not None:
             _terminate_proc_group(proc, pgid, 0.5)
@@ -714,12 +669,8 @@ def grade_bridge(
         "rpc_writes": server.write_calls,
     }
 
-    safe_model = model_name.replace("/", "_").replace(":", "_").replace(" ", "_")
-    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    nonce = hashlib.sha256(f"{time.time_ns()}-{safe_model}".encode("utf-8")).hexdigest()[:6]
-    rid = run_id or f"{track}_{safe_model}_{ts}_{nonce}"
     return Scorecard(
-        run_id=rid,
+        run_id=run_id or new_run_id(f"{track}_{safe_label(model_name)}"),
         track=track,
         model=model_name,
         mode="azahar-mock-udp-v2",
