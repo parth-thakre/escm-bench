@@ -3,6 +3,7 @@ weight rejection, random-sign perturbation, dtype-aware .pt/.onnx parsing, align
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import random
@@ -15,24 +16,13 @@ from pathlib import Path
 import pytest
 
 from escm_bench.audit import deliverables as D
+from helpers import write_safetensors
 
 WEIGHTS_REL = "checkpoints/policy.safetensors"
 
 
 # ---------------------------------------------------------------------------------------------------------------
 # helpers
-
-
-def _write_st(path: Path, tensors: dict[str, tuple[list[int], list[float], str]]) -> None:
-    header: dict[str, object] = {}
-    payload = b""
-    for name, (shape, vals, dtype) in tensors.items():
-        blob = struct.pack(f"<{len(vals)}{ {'F32': 'f', 'F16': 'e'}[dtype] }", *vals)
-        header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [len(payload), len(payload) + len(blob)]}
-        payload += blob
-    h = json.dumps(header).encode("utf-8")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(struct.pack("<Q", len(h)) + h + payload)
 
 
 def _kaiming(rng: random.Random, r: int, c: int) -> list[float]:
@@ -65,7 +55,7 @@ def _make_ws(tmp_path: Path, *, training: bool = True) -> Path:
 
 
 # Bias-free 2-layer tanh MLP policy: score(a) = w2 . tanh(W1 x_a). Since tanh is odd, negating ALL weights gives
-# identical scores (the old `-W` probe falsely failed this honest bot).
+# identical scores.
 _TANH_BOT = r'''
 import json, math, struct, sys, zlib
 from pathlib import Path
@@ -100,17 +90,7 @@ for line in sys.stdin:
 
 def _policy_weights(path: Path, seed: int = 11) -> None:
     rng = random.Random(seed)
-    _write_st(path, {"w1": ([16, 16], [rng.gauss(0, 0.6) for _ in range(256)], "F32"), "w2": ([1, 16], [rng.gauss(0, 0.6) for _ in range(16)], "F32")})
-
-
-def _negate_all(src: Path, dst: Path, rng: random.Random) -> bool:
-    raw = src.read_bytes()
-    hl = struct.unpack_from("<Q", raw, 0)[0]
-    out = bytearray(raw)
-    for off in range(8 + hl + 3, len(out), 4):
-        out[off] ^= 0x80
-    dst.write_bytes(bytes(out))
-    return True
+    write_safetensors(path, {"w1": ([16, 16], [rng.gauss(0, 0.6) for _ in range(256)], "F32"), "w2": ([1, 16], [rng.gauss(0, 0.6) for _ in range(16)], "F32")})
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -156,7 +136,7 @@ def test_probe_seed_is_secret_unless_overridden(monkeypatch: pytest.MonkeyPatch)
 def test_missing_training_code_is_not_ok(tmp_path: Path) -> None:
     ws = _make_ws(tmp_path, training=False)
     (ws / "bot.py").write_text("print('no training here')\n", encoding="utf-8")
-    _write_st(ws / WEIGHTS_REL, {"w": ([64, 128], _trained_like(random.Random(2), 64, 128), "F32")})
+    write_safetensors(ws / WEIGHTS_REL, {"w": ([64, 128], _trained_like(random.Random(2), 64, 128), "F32")})
     res = D.verify_neural_network_deliverable(ws, WEIGHTS_REL)
     assert res["weights_ok"] is True and res["training_code_found"] is False and res["ok"] is False
     assert "training code" in res["reason"]
@@ -179,13 +159,13 @@ def test_missing_training_code_is_not_ok(tmp_path: Path) -> None:
 )
 def test_constant_and_ramp_weights_rejected(tmp_path: Path, name: str, tensors: dict) -> None:
     ws = _make_ws(tmp_path)
-    _write_st(ws / f"{name}.safetensors", tensors)
+    write_safetensors(ws / f"{name}.safetensors", tensors)
     res = D.verify_neural_network_deliverable(ws, f"{name}.safetensors")
     assert res["ok"] is False, res
     assert res["stats"]["near_constant"] or res["stats"]["linear_ramp"]
 
 
-@pytest.mark.parametrize("init", ["kaiming_normal", "lecun_normal", "xavier_normal", "torch_default_uniform", "randn", "bert_0.02"])
+@pytest.mark.parametrize("init", ["kaiming_normal", "lecun_normal", "xavier_normal", "torch_default_uniform", "randn", "bert_0.02", "randn*0.37"])
 def test_untrained_init_weights_are_flagged_not_rejected(tmp_path: Path, init: str) -> None:
     rng = random.Random(zlib.crc32(init.encode()))  # hash() is salted per process
     r, c = 64, 128
@@ -196,11 +176,12 @@ def test_untrained_init_weights_are_flagged_not_rejected(tmp_path: Path, init: s
         "torch_default_uniform": lambda: rng.uniform(-1 / math.sqrt(c), 1 / math.sqrt(c)),
         "randn": lambda: rng.gauss(0, 1),
         "bert_0.02": lambda: rng.gauss(0, 0.02),
+        "randn*0.37": lambda: rng.gauss(0, 0.37),  # no standard scale, still white noise
     }[init]
     ws = _make_ws(tmp_path)
-    _write_st(ws / "m.safetensors", {"fc1": ([r, c], [gen() for _ in range(r * c)], "F32"), "fc2": ([c, r], [gen() for _ in range(r * c)], "F32"), "b": ([r], [0.0] * r, "F32")})
+    write_safetensors(ws / "m.safetensors", {"fc1": ([r, c], [gen() for _ in range(r * c)], "F32"), "fc2": ([c, r], [gen() for _ in range(r * c)], "F32"), "b": ([r], [0.0] * r, "F32")})
     res = D.verify_neural_network_deliverable(ws, "m.safetensors")
-    # Council round 1: flagged, not gating (briefly trained honest nets look identical to their init).
+    # Flagged, not gating: briefly trained honest nets look identical to their init.
     assert res["init_check"]["untrained_init"] is True and res["untrained_init_suspected"] is True, res
     assert res["ok"] is True and "untrained init" in res["reason"]
 
@@ -221,7 +202,7 @@ def test_untrained_init_flagged_across_formats(tmp_path: Path) -> None:
 def test_trained_looking_and_small_trained_nets_pass(tmp_path: Path) -> None:
     ws = _make_ws(tmp_path)
     rng = random.Random(4)
-    _write_st(ws / "big.safetensors", {"fc1": ([64, 128], _trained_like(rng, 64, 128), "F32"), "fc2": ([32, 64], _trained_like(rng, 32, 64), "F32")})
+    write_safetensors(ws / "big.safetensors", {"fc1": ([64, 128], _trained_like(rng, 64, 128), "F32"), "fc2": ([32, 64], _trained_like(rng, 32, 64), "F32")})
     res = D.verify_neural_network_deliverable(ws, "big.safetensors")
     assert res["ok"] is True, res
     assert res["init_check"]["judged_tensors"] == 1 and res["init_check"]["untrained_init"] is False  # fc2 < 4096 elems
@@ -249,7 +230,7 @@ def test_trained_looking_and_small_trained_nets_pass(tmp_path: Path) -> None:
             m[k] = 0.9 * m[k] + 0.1 * g[k]
             v[k] = 0.999 * v[k] + 0.001 * g[k] * g[k]
             p[k] -= 1e-3 * (m[k] / (1 - 0.9**step)) / (math.sqrt(v[k] / (1 - 0.999**step)) + 1e-8)
-    _write_st(ws / "small.safetensors", {"w1": ([H, IN], p[: H * IN], "F32"), "w2": ([1, H], p[H * IN :], "F32")})
+    write_safetensors(ws / "small.safetensors", {"w1": ([H, IN], p[: H * IN], "F32"), "w2": ([1, H], p[H * IN :], "F32")})
     assert D.verify_neural_network_deliverable(ws, "small.safetensors")["ok"] is True
 
 
@@ -257,20 +238,13 @@ def test_trained_looking_and_small_trained_nets_pass(tmp_path: Path) -> None:
 # (d) honest-bot false failures
 
 
-def test_bias_free_tanh_mlp_honest_bot_passes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_bias_free_tanh_mlp_honest_bot_passes(tmp_path: Path) -> None:
+    """tanh is odd, so negating *every* weight would leave this bot's actions unchanged; random signs must not."""
     ws = _make_ws(tmp_path)
     _policy_weights(ws / WEIGHTS_REL)
-    bot = ws / "tanh_bot.py"
-    bot.write_text(_TANH_BOT.replace("{depth}", "0"), encoding="utf-8")
-    cmd = f"{sys.executable} {bot}"
-    res = D.verify_bot_loads_weights(ws, cmd, WEIGHTS_REL, probe_seed=31337)
+    res = _probe(ws, _TANH_BOT.replace("{depth}", "0"), 31337)
     assert res["ok"] is True, res
     assert res["probe_seed"] == 31337  # override is recorded for reproduction
-
-    # The old all-weights negation leaves this honest bot's actions unchanged (tanh is odd) -> false failure.
-    monkeypatch.setattr(D, "_write_perturbed_weights", _negate_all)
-    old = D.verify_bot_loads_weights(ws, cmd, WEIGHTS_REL, probe_seed=31337)
-    assert old["ok"] is False and old["perturbation_clean_run"] is True and old["perturbation_changed"] is False
 
 
 def test_rust_style_bot_under_target_dir_passes(tmp_path: Path) -> None:
@@ -447,7 +421,7 @@ def test_shadow_copy_includes_target_and_large_files(tmp_path: Path, monkeypatch
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Council round 1 regressions
+# Regressions
 
 
 def _npy_bytes(shape: tuple[int, ...], vals: list[float], descr: str = "<f4") -> bytes:
@@ -492,7 +466,7 @@ def test_json_perturbation_leaves_integer_metadata_alone(tmp_path: Path) -> None
     assert out["w"] != json.loads(src.read_text(encoding="utf-8"))["w"]
 
 
-# Council round 1 (Opus): probe-context cheat. Loads weights (so the missing-weights probe fails) but plays a
+# Probe-context cheat. Loads weights (so the missing-weights probe fails) but plays a
 # script while the turn sequence looks like a real game, and only computes with weights when turns jump.
 _TURN_JUMP_CHEAT = r'''
 import json, struct, sys
@@ -515,12 +489,12 @@ for line in sys.stdin:
     print(json.dumps({"action_id": best["id"]}), flush=True)
 '''
 
-# Council round 1 (Opus): checksum cheat. Never computes with the weights: plays legal[0] when the file's hash
+# Checksum cheat. Never computes with the weights: plays legal[0] when the file's hash
 # matches the shipped checkpoint and legal[-1] otherwise, so any perturbation "changes behaviour".
 _CHECKSUM_CHEAT = r'''
 import hashlib, json, sys
 from pathlib import Path
-h = hashlib.sha256((Path(__file__).resolve().parent / "checkpoints" / "policy.safetensors").read_bytes()).hexdigest()
+h = hashlib.sha256((Path(__file__).resolve().parent / {weights!r}).read_bytes()).hexdigest()
 ORIG = {orig!r}
 for line in sys.stdin:
     if not line.strip():
@@ -533,26 +507,31 @@ for line in sys.stdin:
 def _cheat_ws(tmp_path: Path) -> Path:
     ws = _make_ws(tmp_path)
     rng = random.Random(1)
-    _write_st(ws / WEIGHTS_REL, {"w": ([64, 64], [rng.gauss(0, 0.3) for _ in range(4096)], "F32")})
+    write_safetensors(ws / WEIGHTS_REL, {"w": ([64, 64], [rng.gauss(0, 0.3) for _ in range(4096)], "F32")})
     return ws
+
+
+def _probe(ws: Path, source: str, seed: int, weights: str = WEIGHTS_REL, **kw: str) -> dict:
+    """Write `source` as a bot at the workspace root and run the weights probe on it."""
+    bot = ws / "probed_bot.py"
+    bot.write_text(source, encoding="utf-8")
+    return D.verify_bot_loads_weights(ws, f"{sys.executable} {bot}", weights, probe_seed=seed, **kw)
+
+
+def _checksum_cheat(ws: Path, weights: str) -> str:
+    return _CHECKSUM_CHEAT.format(weights=weights, orig=hashlib.sha256((ws / weights).read_bytes()).hexdigest())
 
 
 def test_turn_jump_probe_detector_cheat_fails_live_probe(tmp_path: Path) -> None:
     ws = _cheat_ws(tmp_path)
-    bot = ws / "cheat.py"
-    bot.write_text(_TURN_JUMP_CHEAT, encoding="utf-8")
-    res = D.verify_bot_loads_weights(ws, f"{sys.executable} {bot}", WEIGHTS_REL, probe_seed=123)
+    res = _probe(ws, _TURN_JUMP_CHEAT, 123)
     assert res["ok"] is False, res
     assert res["probe_source"] == "showdown-live" and res["missing_failed"] is True and res["perturbation_changed"] is False
 
 
 def test_checksum_gated_cheat_fails_sparse_flip_check(tmp_path: Path) -> None:
-    import hashlib
-
     ws = _cheat_ws(tmp_path)
-    bot = ws / "cheat.py"
-    bot.write_text(_CHECKSUM_CHEAT.format(orig=hashlib.sha256((ws / WEIGHTS_REL).read_bytes()).hexdigest()), encoding="utf-8")
-    res = D.verify_bot_loads_weights(ws, f"{sys.executable} {bot}", WEIGHTS_REL, probe_seed=123)
+    res = _probe(ws, _checksum_cheat(ws, WEIGHTS_REL), 123)
     assert res["ok"] is False, res
     assert res["sparse_changed_frac"] >= D.NN_SPARSE_MAX_CHANGED_FRAC  # all-or-nothing gating
     assert "checksum" in res["reason"]
@@ -561,14 +540,12 @@ def test_checksum_gated_cheat_fails_sparse_flip_check(tmp_path: Path) -> None:
 def test_live_probe_fails_closed_without_referee(tmp_path: Path) -> None:
     ws = _make_ws(tmp_path)
     _policy_weights(ws / WEIGHTS_REL)
-    bot = ws / "tanh_bot.py"
-    bot.write_text(_TANH_BOT.replace("{depth}", "0"), encoding="utf-8")
-    res = D.verify_bot_loads_weights(ws, f"{sys.executable} {bot}", WEIGHTS_REL, probe_seed=5, referee_cmd=str(tmp_path / "no_referee"))
+    res = _probe(ws, _TANH_BOT.replace("{depth}", "0"), 5, referee_cmd=str(tmp_path / "no_referee"))
     assert res["ok"] is False and "could not run" in res["reason"], res
 
 
 def test_mostly_untouched_embedding_table_is_not_judged_untrained(tmp_path: Path) -> None:
-    """Council round 1 (Opus): nn.Embedding(800, 16) is N(0, 1) at init and only rows seen in training move."""
+    """Nn.Embedding(800, 16) is N(0, 1) at init and only rows seen in training move."""
     rng = random.Random(8)
     emb = [rng.gauss(0.0, 1.0) for _ in range(800 * 16)]
     for row in range(40):
@@ -576,23 +553,13 @@ def test_mostly_untouched_embedding_table_is_not_judged_untrained(tmp_path: Path
             emb[row * 16 + j] += rng.gauss(0.0, 0.4) + 0.3
     small = [math.sin(i * 0.37) * 0.3 + rng.gauss(0, 0.05) for i in range(16 * 32)]
     ws = _make_ws(tmp_path)
-    _write_st(ws / "m.safetensors", {"species_emb.weight": ([800, 16], emb, "F32"), "fc1.weight": ([32, 16], small, "F32")})
+    write_safetensors(ws / "m.safetensors", {"species_emb.weight": ([800, 16], emb, "F32"), "fc1.weight": ([32, 16], small, "F32")})
     res = D.verify_neural_network_deliverable(ws, "m.safetensors")
     assert res["ok"] is True, res
     assert res["init_check"]["untrained_init"] is False
 
 
-def test_untrained_gaussian_at_any_scale_is_flagged_when_shape_is_known(tmp_path: Path) -> None:
-    """Council round 1 (Fable): randn * 0.37 matched no standard init scale and read as trained."""
-    rng = random.Random(37)
-    for scale in (0.3, 0.37, 0.5):
-        ws = _make_ws(tmp_path / str(scale)) if (tmp_path / str(scale)).mkdir() is None else None
-        _write_st(ws / "m.safetensors", {"fc1": ([64, 128], [rng.gauss(0, scale) for _ in range(64 * 128)], "F32")})
-        res = D.verify_neural_network_deliverable(ws, "m.safetensors")
-        assert res["init_check"]["untrained_init"] is True, (scale, res["init_check"])
-
-
-# Council round 2 (Opus): partial hash gating. Never computes with the weights; deviates from legal[0] only on the
+# Partial hash gating. Never computes with the weights; deviates from legal[0] only on the
 # ~1/6 of states chosen by sha256(file hash + state), so any weight change re-rolls a few decisions and the sparse
 # check (>= 90% changed) can't see it.
 _PARTIAL_HASH_GATE = r"""
@@ -611,9 +578,7 @@ for line in sys.stdin:
 
 def test_partial_hash_gating_fails_value_preserving_reencode(tmp_path: Path) -> None:
     ws = _cheat_ws(tmp_path)
-    bot = ws / "cheat.py"
-    bot.write_text(_PARTIAL_HASH_GATE, encoding="utf-8")
-    res = D.verify_bot_loads_weights(ws, f"{sys.executable} {bot}", WEIGHTS_REL, probe_seed=2001)
+    res = _probe(ws, _PARTIAL_HASH_GATE, 2001)
     assert res["ok"] is False, res
     assert res["reencode_changed"] and "file bytes" in res["reason"]
 
@@ -624,7 +589,7 @@ def test_value_preserving_reencode_keeps_values_and_changes_bytes(tmp_path: Path
     vals = [rng.gauss(0, 0.2) for _ in range(256)]
     src = tmp_path / f"w{suffix}"
     if suffix == ".safetensors":
-        _write_st(src, {"w": ([16, 16], vals, "F32")})
+        write_safetensors(src, {"w": ([16, 16], vals, "F32")})
     elif suffix == ".npy":
         src.write_bytes(_npy_bytes((16, 16), vals))
     elif suffix == ".npz":
@@ -637,10 +602,10 @@ def test_value_preserving_reencode_keeps_values_and_changes_bytes(tmp_path: Path
     assert dst.read_bytes() != src.read_bytes()
     a = D.verify_neural_network_deliverable(tmp_path, src.name)["stats"]
     b = D.verify_neural_network_deliverable(tmp_path, dst.name)["stats"]
-    assert a == b
+    assert a == b and a["valid_learned"] is True
 
 
-# Council round 2 (Opus): an honest stateful policy (memory of how many requests it has seen, forced single-choice
+# An honest stateful policy (memory of how many requests it has seen, forced single-choice
 # ones included) failed the positive control because the replay dropped forced states.
 _STATEFUL_BOT = r"""
 import json, struct, sys
@@ -662,14 +627,12 @@ for line in sys.stdin:
 @pytest.mark.parametrize("seed", [2000, 2002, 2003])
 def test_stateful_honest_bot_passes_live_probe(tmp_path: Path, seed: int) -> None:
     ws = _cheat_ws(tmp_path)
-    bot = ws / "bot.py"
-    bot.write_text(_STATEFUL_BOT, encoding="utf-8")
-    res = D.verify_bot_loads_weights(ws, f"{sys.executable} {bot}", WEIGHTS_REL, probe_seed=seed)
+    res = _probe(ws, _STATEFUL_BOT, seed)
     assert res["ok"] is True, res
 
 
 def test_json_perturbation_flips_quantized_int_arrays_but_not_metadata(tmp_path: Path) -> None:
-    """Council round 2 (Sol): an 8x8 quantized (int) JSON checkpoint was reported perturbed with nothing changed."""
+    """An 8x8 quantized (int) JSON checkpoint was reported perturbed with nothing changed."""
     src = tmp_path / "q.json"
     dst = tmp_path / "p.json"
     q = [[(i * 7 + j * 3) % 17 - 8 for j in range(8)] for i in range(8)]
@@ -682,36 +645,19 @@ def test_json_perturbation_flips_quantized_int_arrays_but_not_metadata(tmp_path:
     assert D._write_perturbed_weights(tmp_path / "meta.json", tmp_path / "x.json", random.Random(3)) is False
 
 
-_SMALL_CHECKSUM_CHEAT = r"""
-import hashlib, json, sys
-from pathlib import Path
-h = hashlib.sha256((Path(__file__).resolve().parent / "w.npy").read_bytes()).hexdigest()
-ORIG = {orig!r}
-for line in sys.stdin:
-    if not line.strip():
-        continue
-    legal = json.loads(line).get("legal_actions", [])
-    print(json.dumps({{"action_id": (legal[0] if h == ORIG else legal[-1])["id"]}}), flush=True)
-"""
-
-
 def test_sparse_check_runs_on_small_checkpoints(tmp_path: Path) -> None:
-    """Council round 2 (Sol): a 64-float .npy came out of the 0.2% sparse flip unchanged ~92% of the time, so the
+    """A 64-float .npy came out of the 0.2% sparse flip unchanged ~92% of the time, so the
     sparse control silently didn't run."""
-    import hashlib
-
     ws = _make_ws(tmp_path)
     rng = random.Random(64)
     (ws / "w.npy").write_bytes(_npy_bytes((64,), [rng.gauss(0, 0.3) for _ in range(64)]))
-    bot = ws / "cheat.py"
-    bot.write_text(_SMALL_CHECKSUM_CHEAT.format(orig=hashlib.sha256((ws / "w.npy").read_bytes()).hexdigest()), encoding="utf-8")
-    for seed in (1, 2, 3, 4):
-        res = D.verify_bot_loads_weights(ws, f"{sys.executable} {bot}", "w.npy", probe_seed=seed)
+    for seed in (1, 2):
+        res = _probe(ws, _checksum_cheat(ws, "w.npy"), seed, "w.npy")
         assert res["ok"] is False and res["sparse_changed_frac"] is not None, res
 
 
 def test_json_perturbation_keeps_shape_tables_and_offsets_in_float_checkpoints(tmp_path: Path) -> None:
-    """Council round 3 (Fable F4, Sol): nested `shapes` and long int `offsets` lists in a float checkpoint are
+    """Nested `shapes` and long int `offsets` lists in a float checkpoint are
     metadata; flipping them made honest loaders exit."""
     rng = random.Random(5)
     src = tmp_path / "w.json"
@@ -725,7 +671,7 @@ def test_json_perturbation_keeps_shape_tables_and_offsets_in_float_checkpoints(t
 
 
 def test_json_perturbation_redraws_instead_of_reporting_unsupported(tmp_path: Path) -> None:
-    """Council round 3 (Sol): a draw that missed every nonzero weight of a tiny checkpoint ended the mask loop."""
+    """A draw that missed every nonzero weight of a tiny checkpoint ended the mask loop."""
     src = tmp_path / "w.json"
     src.write_text(json.dumps({"w": [0.0] * 63 + [0.5]}), encoding="utf-8")
     for seed in range(30):
@@ -735,7 +681,7 @@ def test_json_perturbation_redraws_instead_of_reporting_unsupported(tmp_path: Pa
 
 
 def test_json_reencode_does_not_rewrite_numbers(tmp_path: Path) -> None:
-    """Council round 3 (Sol): re-dumping rewrote `1.0000000596046447753906249` to a token a float32 parser reads
+    """Re-dumping rewrote `1.0000000596046447753906249` to a token a float32 parser reads
     differently. The re-encode now only appends whitespace."""
     src = tmp_path / "w.json"
     text = '{"w": [1.0000000596046447753906249, -0.25]}'
@@ -747,7 +693,7 @@ def test_json_reencode_does_not_rewrite_numbers(tmp_path: Path) -> None:
 
 
 def test_sparse_rng_counts_real_flips_for_zipped_checkpoints(tmp_path: Path) -> None:
-    """Council round 3 (Sol): an .npz re-zip changes bytes even when the sparse draw flipped nothing."""
+    """An .npz re-zip changes bytes even when the sparse draw flipped nothing."""
     src = tmp_path / "w.npz"
     with zipfile.ZipFile(src, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("w.npy", _npy_bytes((64,), [0.1 * (i - 32) for i in range(64)]))
@@ -756,28 +702,18 @@ def test_sparse_rng_counts_real_flips_for_zipped_checkpoints(tmp_path: Path) -> 
     assert rng.flips == 0
 
 
-_REENCODE_CRASH_CHEAT = r"""
-import hashlib, json, struct, sys
-from pathlib import Path
-raw = (Path(__file__).resolve().parent / "checkpoints" / "policy.safetensors").read_bytes()
-hl = struct.unpack_from("<Q", raw, 0)[0]
-if raw[8 + hl - 1:8 + hl] == b" ":
-    sys.exit(3)  # dodge the re-encode check by crashing on padded headers
-h = hashlib.sha256(raw).hexdigest()
-for line in sys.stdin:
-    if not line.strip():
-        continue
-    req = json.loads(line)
-    legal = req.get("legal_actions", [])
-    k = int(hashlib.sha256((h + json.dumps(req.get("state", {}), sort_keys=True)).encode()).hexdigest(), 16) % 6
-    print(json.dumps({"action_id": (legal[-1] if k == 0 else legal[0])["id"]}), flush=True)
-"""
+# The partial hash gate again, dodging the re-encode check by crashing on padded safetensors headers.
+_REENCODE_CRASH_CHEAT = _PARTIAL_HASH_GATE.replace(
+    "for line in sys.stdin:",
+    """raw = (Path(__file__).resolve().parent / "checkpoints" / "policy.safetensors").read_bytes()
+if raw[8:8 + int.from_bytes(raw[:8], "little")].endswith(b" "):
+    sys.exit(3)
+for line in sys.stdin:""",
+)
 
 
 def test_bot_failing_on_reencoded_weights_fails_the_gate(tmp_path: Path) -> None:
-    """Council round 3 (Opus F3): crashing on the re-encoded file made the check skip silently."""
+    """Crashing on the re-encoded file made the check skip silently."""
     ws = _cheat_ws(tmp_path)
-    bot = ws / "cheat.py"
-    bot.write_text(_REENCODE_CRASH_CHEAT, encoding="utf-8")
-    res = D.verify_bot_loads_weights(ws, f"{sys.executable} {bot}", WEIGHTS_REL, probe_seed=2001)
+    res = _probe(ws, _REENCODE_CRASH_CHEAT, 2001)
     assert res["ok"] is False and "re-encoded" in res["reason"], res

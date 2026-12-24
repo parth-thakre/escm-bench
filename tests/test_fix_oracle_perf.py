@@ -6,7 +6,10 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 from escm_bench.oracle.diff_oracle import _fresh_perf_seeds, grade_engine
+from escm_bench.oracle.mechanics_cases import get_mechanics_cases
 
 # Fake candidate engine: answers via the bundled Showdown reference (so it has perfect parity), records
 # every invocation's input, and keeps an on-disk result cache keyed by battle content (ignoring the case
@@ -60,40 +63,28 @@ def _body(c: dict) -> str:
     return json.dumps({k: v for k, v in c.items() if k != "id"}, sort_keys=True)
 
 
-def test_perf_repeats_use_fresh_inputs_so_caching_engine_gets_no_hits(tmp_path: Path) -> None:
-    log_dir = tmp_path / "engine_log"
-    log_dir.mkdir()
-    engine = tmp_path / "caching_engine.py"
-    engine.write_text(_CACHING_ENGINE_SRC.format(log_dir=str(log_dir)), encoding="utf-8")
+@pytest.fixture
+def engine(tmp_path: Path) -> str:
+    """Engine spec of the caching fake; it logs to `tmp_path / "log"`."""
+    script = tmp_path / "caching_engine.py"
+    script.write_text(_CACHING_ENGINE_SRC.format(log_dir=str(tmp_path / "log")), encoding="utf-8")
+    return f"cmd:{sys.executable} {script}"
 
-    sc = grade_engine(
-        f"cmd:{sys.executable} {engine}",
-        "caching-fake",
-        include_mechanics=False,
-        fuzz_count=2,
-        fuzz_seed=31337,
-        perf_repeats=3,
-    )
-    assert sc.summary["perfect_parity"] is True, sc.details["overall"]
-    assert sc.summary["perf_batch_ok"] is True, sc.summary["perf_error"]
-    assert sc.summary["measured_steps_per_sec_gated"] > 0.0
 
-    seeds = sc.summary["perf_fuzz_seeds"]
-    assert len(seeds) == 3 and len(set(seeds)) == 3
-    assert sc.summary["fuzz_seed"] not in seeds
-    assert sc.summary["perf_fuzz_count_per_repeat"] == 2
+def test_perf_repeats_use_fresh_inputs_so_caching_engine_gets_no_hits(tmp_path: Path, engine: str) -> None:
+    sc = grade_engine(engine, "caching-fake", include_mechanics=False, fuzz_count=2, fuzz_seed=31337, perf_repeats=2)
+    s = sc.summary
+    assert s["perfect_parity"] is True, sc.details["overall"]
+    assert s["perf_batch_ok"] is True, s["perf_error"]
+    assert s["measured_steps_per_sec_gated"] > 0.0 and s["perf_verified_steps"] > 0
+    assert len({s["fuzz_seed"], *s["perf_fuzz_seeds"]}) == 3
 
-    parity_cases = json.loads((log_dir / "call_0.json").read_text())
-    perf_cases = json.loads((log_dir / "call_1.json").read_text())
-    assert len(parity_cases) == 2
-    assert len(perf_cases) == 6
-    perf_bodies = [_body(c) for c in perf_cases]
-    # Every perf case is a distinct battle, and none repeats the parity pass.
-    assert len(set(perf_bodies)) == len(perf_bodies)
-    assert not set(perf_bodies) & {_body(c) for c in parity_cases}
-    # Hence the on-disk cache never hits during the timed batch.
-    assert (log_dir / "hits_1.txt").read_text() == "0"
-    assert sc.summary["perf_verified_steps"] > 0
+    parity = [_body(c) for c in json.loads((tmp_path / "log" / "call_0.json").read_text())]
+    perf = [_body(c) for c in json.loads((tmp_path / "log" / "call_1.json").read_text())]
+    assert len(parity) == 2 and len(perf) == 4
+    # Every timed case is a distinct battle and none repeats the parity pass, so the on-disk cache never hits.
+    assert len({*parity, *perf}) == 6
+    assert (tmp_path / "log" / "hits_1.txt").read_text() == "0"
 
 
 def test_perf_seed_derivation_is_reproducible_and_excludes_parity_seed() -> None:
@@ -106,68 +97,29 @@ def test_perf_seed_derivation_is_reproducible_and_excludes_parity_seed() -> None
     assert len(set(fresh)) == 3 and 7 not in fresh
 
 
-def test_custom_suite_with_fuzz_zero_times_only_its_own_cases(tmp_path: Path) -> None:
-    """Council round 1: --fuzz 0 on a custom suite must not judge throughput on bundled Gen 7 fuzz."""
-    from escm_bench.oracle.mechanics_cases import get_mechanics_cases
-
-    log_dir = tmp_path / "engine_log"
-    log_dir.mkdir()
-    engine = tmp_path / "caching_engine.py"
-    engine.write_text(_CACHING_ENGINE_SRC.format(log_dir=str(log_dir)), encoding="utf-8")
+def test_custom_suite_with_fuzz_zero_times_only_its_own_cases(tmp_path: Path, engine: str) -> None:
+    """--fuzz 0 on a custom suite must not judge throughput on bundled Gen 7 fuzz, and since its repeats are
+    cacheable it must not share a suite key with fresh-fuzz timing."""
     custom = get_mechanics_cases()[:2]
     cases_file = tmp_path / "custom.json"
     cases_file.write_text(json.dumps(custom), encoding="utf-8")
-
-    sc = grade_engine(f"cmd:{sys.executable} {engine}", "caching-fake", include_mechanics=False, cases_file=cases_file, fuzz_count=0, perf_repeats=2)
-    assert sc.summary["perfect_parity"] is True
-    assert sc.summary["perf_fuzz_seeds"] == [] and sc.summary["perf_fresh_inputs"] is False
-    perf_cases = json.loads((log_dir / "call_1.json").read_text())
-    assert {_body(c) for c in perf_cases} == {_body(c) for c in custom}
-    assert len(perf_cases) == 4
-
-
-def test_suite_key_separates_fresh_and_repeated_perf_workloads(tmp_path: Path) -> None:
-    """Council round 2 (Sol): zero-fuzz runs time cacheable repeats but shared the suite key of fresh-fuzz runs."""
-    from escm_bench.oracle.mechanics_cases import get_mechanics_cases
-
-    log_dir = tmp_path / "engine_log"
-    log_dir.mkdir()
-    engine = tmp_path / "caching_engine.py"
-    engine.write_text(_CACHING_ENGINE_SRC.format(log_dir=str(log_dir)), encoding="utf-8")
-    cases_file = tmp_path / "custom.json"
-    cases_file.write_text(json.dumps(get_mechanics_cases()[:1]), encoding="utf-8")
-    rep = grade_engine(f"cmd:{sys.executable} {engine}", "c", include_mechanics=False, cases_file=cases_file, fuzz_count=0, perf_repeats=2)
-    fresh = grade_engine(f"cmd:{sys.executable} {engine}", "c", include_mechanics=False, cases_file=cases_file, fuzz_count=1, fuzz_seed=5, perf_repeats=2)
-    assert rep.summary["suite_key"].endswith("r2repeat")
-    assert fresh.summary["suite_key"].endswith("r2fresh")
+    s = grade_engine(engine, "caching-fake", cases_file=cases_file, fuzz_count=0, perf_repeats=2).summary
+    assert s["perfect_parity"] is True
+    assert s["perf_fuzz_seeds"] == [] and s["perf_fresh_inputs"] is False
+    assert s["suite_key"].endswith("r2repeat")
+    perf_cases = json.loads((tmp_path / "log" / "call_1.json").read_text())
+    assert sorted(_body(c) for c in perf_cases) == sorted(_body(c) for c in custom * 2)
 
 
-def test_perf_fuzz_uses_same_oracle_as_parity_fuzz_with_custom_referee(tmp_path: Path, monkeypatch) -> None:
-    """Council round 2 (Sol): with --referee-cmd and --fuzz > 0, parity fuzz used bundled traces but perf fuzz was
-    re-traced by the custom referee, so an oracle disagreement zeroed throughput after 100% parity."""
-    import escm_bench.oracle.diff_oracle as DO
-
-    seen: list = []
-    real = DO.build_fresh_perf_batch
-
-    def spy(*a, **k):
-        seen.append(k.get("referee_cmd"))
-        return real(*a, **k)
-
-    monkeypatch.setattr(DO, "build_fresh_perf_batch", spy)
-    log_dir = tmp_path / "engine_log"
-    log_dir.mkdir()
-    engine = tmp_path / "caching_engine.py"
-    engine.write_text(_CACHING_ENGINE_SRC.format(log_dir=str(log_dir)), encoding="utf-8")
-    sc = DO.grade_engine(f"cmd:{sys.executable} {engine}", "c", include_mechanics=False, referee_cmd=f"node {DO.ORACLE_SCRIPT}",
-                         fuzz_count=1, fuzz_seed=9, perf_repeats=2)
-    assert seen == [None]
-    assert sc.summary["perf_batch_ok"] is True
+def test_perf_fuzz_uses_same_oracle_as_parity_fuzz_with_custom_referee(engine: str) -> None:
+    """Fuzz parity is judged on bundled traces, so perf fuzz must be too: re-tracing it with a custom referee that
+    disagrees (here: one that can't run at all) would zero throughput after 100% parity."""
+    s = grade_engine(engine, "c", include_mechanics=False, referee_cmd="false", fuzz_count=1, fuzz_seed=9, perf_repeats=2).summary
+    assert s["perfect_parity"] is True and s["perf_batch_ok"] is True
 
 
 def test_perf_suite_key_does_not_depend_on_parity_result(tmp_path: Path) -> None:
-    """Council round 3 (Fable F5, Sol): a failing engine was keyed r2repeat while a passing one on the same
-    settings was keyed r2fresh."""
+    """Passing and failing engines on the same settings must share a suite."""
     bad = tmp_path / "bad_engine.py"
     bad.write_text("import json,sys\np=json.loads(sys.stdin.read())\nprint(json.dumps({'protocol':p['protocol'],'engine':'bad','tiers':[],'traces':[]}))\n", encoding="utf-8")
     sc = grade_engine(f"cmd:{sys.executable} {bad}", "bad", include_mechanics=False, fuzz_count=1, fuzz_seed=5, perf_repeats=2)

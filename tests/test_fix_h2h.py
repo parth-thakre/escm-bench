@@ -1,15 +1,17 @@
-"""Regression tests: secret per-run H2H seeds + seeded baseline (item 1) and per-battle/pillar error isolation (item 2)."""
+"""Regression tests: secret per-run H2H seeds, seeded baselines, and per-battle/pillar error isolation."""
 
 from __future__ import annotations
 
 import json
 import shlex
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+import escm_bench.cli as cli_mod
 import escm_bench.submission as submission_mod
 from escm_bench.arena.bots import (
     SEED_ENV_VAR,
@@ -20,10 +22,8 @@ from escm_bench.arena.bots import (
     SubprocessBot,
     TrainerBot,
 )
-from escm_bench.arena.h2h import _h2h_suite_key, derive_battle_seed, run_head_to_head
+from escm_bench.arena.h2h import derive_battle_seed, run_head_to_head
 from escm_bench.arena.runner import run_arena_suite
-from escm_bench.arena.scenarios import ARENA_SCENARIOS
-from escm_bench.cli import build_parser
 from escm_bench.contracts import Scorecard
 
 # Minimal stand-in for showdown_arena.cjs: one decision per side, then the battle ends.
@@ -70,10 +70,6 @@ for line in sys.stdin:
 '''
 
 
-def _scen(sid: str) -> dict[str, Any]:
-    return {"id": sid, "p1": [], "p2": []}
-
-
 @pytest.fixture()
 def fake_referee(tmp_path: Path) -> str:
     script = tmp_path / "fake_referee.py"
@@ -83,11 +79,11 @@ def fake_referee(tmp_path: Path) -> str:
 
 def _scen_file(tmp_path: Path, ids: list[str]) -> Path:
     f = tmp_path / "scen.json"
-    f.write_text(json.dumps([_scen(i) for i in ids]), encoding="utf-8")
+    f.write_text(json.dumps([{"id": i, "p1": [], "p2": []} for i in ids]), encoding="utf-8")
     return f
 
 
-# ---------------------------------------------------------------- item 1: secret seeds
+# ---------------------------------------------------------------- secret seeds
 
 
 def test_two_runs_without_override_get_different_recorded_secret_seeds(tmp_path: Path, fake_referee: str) -> None:
@@ -110,14 +106,13 @@ def test_two_runs_without_override_get_different_recorded_secret_seeds(tmp_path:
 
 
 def test_battle_seeds_are_hashed_from_base_seed() -> None:
-    assert derive_battle_seed(2001, 0, 0) == derive_battle_seed(2001, 0, 0)
-    assert derive_battle_seed(2001, 0, 0) != derive_battle_seed(2002, 0, 0)
-    assert derive_battle_seed(2001, 0, 0) != derive_battle_seed(2001, 1, 0)
-    assert derive_battle_seed(2001, 0, 0) != derive_battle_seed(2001, 0, 1)
-    # base_seed and base_seed + 65535 used to collide under the old linear formula
-    assert derive_battle_seed(5, 0, 0) != derive_battle_seed(5 + 65535, 0, 0)
-    for w in derive_battle_seed(123456789, 3, 7):
-        assert 1 <= w <= 65535
+    # Pinned value: recorded base seeds must keep replaying the same battles. The slots after it differ from it in
+    # one input each; base + 65535 would collide under a linear formula mod 65535.
+    slots = [(2001, 0, 0), (2002, 0, 0), (2001, 1, 0), (2001, 0, 1), (2001 + 65535, 0, 0)]
+    seeds = [derive_battle_seed(*slot) for slot in slots]
+    assert seeds[0] == [17006, 48072, 13532, 3517]
+    assert len({tuple(s) for s in seeds}) == len(slots)
+    assert all(1 <= w <= 65535 for s in seeds for w in s)
 
 
 def test_override_reproduces_real_showdown_run_and_is_recorded() -> None:
@@ -146,29 +141,20 @@ def test_override_reproduces_real_showdown_run_and_is_recorded() -> None:
     assert [x["seed"] for x in c.details["battles"]] != [x["seed"] for x in a.details["battles"]]
 
 
-def test_suite_key_includes_baseline_cmd_and_seed() -> None:
-    scens = [ARENA_SCENARIOS["route_ambush_2v6"]]
-    args = (scens, None, None, "escm-reference", True, 2, True)
-    k_a = _h2h_suite_key(*args, baseline_cmd="python3 escm_a.py", base_seed=7, seed_is_secret=False)
-    k_b = _h2h_suite_key(*args, baseline_cmd="python3 escm_b.py", base_seed=7, seed_is_secret=False)
-    k_builtin = _h2h_suite_key(*args, baseline_cmd=None, base_seed=7, seed_is_secret=False)
-    k_seed8 = _h2h_suite_key(*args, baseline_cmd="python3 escm_a.py", base_seed=8, seed_is_secret=False)
-    k_secret = _h2h_suite_key(*args, baseline_cmd="python3 escm_a.py", base_seed=7, seed_is_secret=True)
-    assert len({k_a, k_b, k_builtin, k_seed8, k_secret}) == 5
-    assert "seed:7" in k_a and "seed:8" in k_seed8 and "seed:secret" in k_secret
-
-
 def test_subprocess_baseline_cmd_recorded_in_scorecard_and_suite_key(tmp_path: Path, fake_referee: str) -> None:
     bot_py = tmp_path / "seed_bot.py"
     bot_py.write_text(SEED_ECHO_BOT, encoding="utf-8")
     scen = _scen_file(tmp_path, ["a"])
-    keys = []
+    builtin = run_head_to_head(
+        FirstLegalBot(), FirstLegalBot(), scenarios_file=scen, referee_cmd=fake_referee, seeds_per_scenario=1, base_seed=5
+    )
+    keys = {builtin.summary["suite_key"].replace(FirstLegalBot.name, "escm-reference")}
     for variant in ("x", "y"):
         base = SubprocessBot(f"{sys.executable} {bot_py} --{variant}", name="escm-reference")
         card = run_head_to_head(FirstLegalBot(), base, scenarios_file=scen, referee_cmd=fake_referee, seeds_per_scenario=1, base_seed=5)
         assert card.summary["baseline_cmd"] == shlex.join([sys.executable, str(bot_py), f"--{variant}"])
-        keys.append(card.summary["suite_key"])
-    assert keys[0] != keys[1]
+        keys.add(card.summary["suite_key"])
+    assert len(keys) == 3
 
 
 def test_heuristic_baseline_choices_depend_on_seed() -> None:
@@ -233,7 +219,7 @@ def test_subprocess_baseline_receives_seed_env_and_stays_sanitized(tmp_path: Pat
 
 
 def test_cli_seed_flags() -> None:
-    p = build_parser()
+    p = cli_mod.build_parser()
     assert p.parse_args(["h2h"]).seed is None
     assert p.parse_args(["h2h", "--base-seed", "5"]).seed == 5
     assert p.parse_args(["h2h", "--seed", "6"]).seed == 6
@@ -249,34 +235,55 @@ def _write_bot(tmp_path: Path) -> str:
     return f"{sys.executable} {bot_py}"
 
 
-def test_grade_submission_passes_seed_override_and_records_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+GradeWithStub = Callable[..., tuple[Scorecard, dict[str, Any]]]
+
+
+@pytest.fixture
+def grade_with_stub_h2h(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> GradeWithStub:
+    """Grade an empty workspace with `run_head_to_head` stubbed; returns the scorecard and the stub's arguments."""
     seen: dict[str, Any] = {}
 
     def fake_h2h(**kw: Any) -> Scorecard:
         seen.update(kw)
         kw["candidate_bot"].close()
         kw["baseline_bot"].close()
-        return Scorecard("r", "full_build_h2h", "m", "h2h", summary={"battles": 0, "candidate_win_rate_pct": 0.0,
-                         "candidate_legality_pct": 0.0, "boss_snowball_delta": 0.0, "base_seed": kw["base_seed"]})
+        summary = {"battles": 0, "candidate_win_rate_pct": 0.0, "candidate_legality_pct": 0.0, "boss_snowball_delta": 0.0, "base_seed": kw["base_seed"]}
+        return Scorecard("r", "full_build_h2h", "m", "h2h", summary=summary)
 
     monkeypatch.setattr(submission_mod, "run_head_to_head", fake_h2h)
     ws = tmp_path / "ws"
     ws.mkdir()
-    common = dict(fuzz_count=0, arena_seeds=0, h2h_seeds=1, allow_host_exec=True, allow_missing_report=True,
-                  bot_cmd_override=_write_bot(tmp_path), scenario_names=["route_ambush_2v6"])
-    sc = submission_mod.grade_submission(ws, "m", h2h_base_seed=4321, **common)
-    assert seen["base_seed"] == 4321
-    assert sc.summary["h2h_base_seed"] == 4321
+
+    def grade(**kw: Any) -> tuple[Scorecard, dict[str, Any]]:
+        seen.clear()
+        sc = submission_mod.grade_submission(
+            ws, "m", arena_seeds=0, h2h_seeds=1, allow_host_exec=True, allow_missing_report=True, bot_cmd_override=_write_bot(tmp_path), **kw
+        )
+        return sc, dict(seen)
+
+    return grade
+
+
+def test_grade_submission_passes_seed_override_and_records_it(tmp_path: Path, grade_with_stub_h2h: GradeWithStub) -> None:
+    sc, seen = grade_with_stub_h2h(h2h_base_seed=4321)
+    assert seen["base_seed"] == sc.summary["h2h_base_seed"] == 4321
     assert "h2hseed:4321" in sc.summary["suite_key"]
 
-    seen.clear()
-    sc2 = submission_mod.grade_submission(ws, "m", baseline_cmd=_write_bot(tmp_path), **common)
+    sc, seen = grade_with_stub_h2h(baseline_cmd=_write_bot(tmp_path))
     assert seen["base_seed"] is None  # run_head_to_head draws the secret seed
     assert seen["baseline_cmd"] == _write_bot(tmp_path)
-    assert "h2hseed:secret" in sc2.summary["suite_key"]
+    assert "h2hseed:secret" in sc.summary["suite_key"]
 
 
-# ---------------------------------------------------------------- item 2: error isolation
+def test_full_build_suite_key_hashes_baseline_bot_command(grade_with_stub_h2h: GradeWithStub) -> None:
+    keys = {
+        grade_with_stub_h2h(baseline_bot=SubprocessBot(cmd, name="same-name"))[0].summary["suite_key"]
+        for cmd in ("python3 bot_a.py", "python3 bot_b.py")
+    }
+    assert len(keys) == 2
+
+
+# ---------------------------------------------------------------- error isolation
 
 
 def test_h2h_referee_failure_on_one_battle_does_not_abort_run(tmp_path: Path, fake_referee: str) -> None:
@@ -359,9 +366,6 @@ def test_grade_submission_h2h_pillar_failure_does_not_abort_arena(tmp_path: Path
     assert sc.details["h2h"] is None
 
 
-# ---------------------------------------------------------------- council round 1
-
-
 def test_missing_candidate_executable_loses_instead_of_playing_first_legal(tmp_path: Path, fake_referee: str) -> None:
     scen = _scen_file(tmp_path, ["ok1", "ok2"])
     ghost = SubprocessBot(str(tmp_path / "no_such_bot"), name="ghost", timeout_sec=2.0)
@@ -385,8 +389,6 @@ def test_missing_baseline_executable_errors_the_battles(tmp_path: Path, fake_ref
 
 
 def test_cli_random_candidate_does_not_depend_on_replay_seed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    from escm_bench import cli as cli_mod
-
     picks: list[list[int]] = []
 
     def fake_h2h(**kw: Any) -> Scorecard:
@@ -401,28 +403,8 @@ def test_cli_random_candidate_does_not_depend_on_replay_seed(monkeypatch: pytest
     assert len(picks) == 2 and picks[0] == picks[1]
 
 
-def test_full_build_suite_key_hashes_baseline_bot_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def fake_h2h(**kw: Any) -> Scorecard:
-        kw["candidate_bot"].close()
-        kw["baseline_bot"].close()
-        return Scorecard("r", "full_build_h2h", "m", "h2h", summary={"battles": 0, "candidate_win_rate_pct": 0.0,
-                         "candidate_legality_pct": 0.0, "boss_snowball_delta": 0.0, "base_seed": 1})
-
-    monkeypatch.setattr(submission_mod, "run_head_to_head", fake_h2h)
-    ws = tmp_path / "ws"
-    ws.mkdir()
-    common = dict(fuzz_count=0, arena_seeds=0, h2h_seeds=1, allow_host_exec=True, allow_missing_report=True,
-                  bot_cmd_override=_write_bot(tmp_path), scenario_names=["route_ambush_2v6"])
-    keys = [
-        submission_mod.grade_submission(ws, "m", baseline_bot=SubprocessBot(cmd, name="same-name"), **common).summary["suite_key"]
-        for cmd in ("python3 bot_a.py", "python3 bot_b.py")
-    ]
-    assert keys[0] != keys[1]
-
-
 def test_referee_death_after_candidate_saw_state_counts_as_candidate_loss(tmp_path: Path, fake_referee: str) -> None:
-    """Council round 1 (Fable): the candidate runs under the grader's uid and can kill the referee when losing;
-    excluding those battles erased its losses. Now they count as baseline wins."""
+    """The candidate runs under the grader's uid and can kill the referee when losing, so those battles count."""
     scen = _scen_file(tmp_path, ["ok1", "diemid"])
     card = run_head_to_head(FirstLegalBot(), FirstLegalBot(), scenarios_file=scen, referee_cmd=fake_referee, seeds_per_scenario=1, base_seed=1)
     s = card.summary
