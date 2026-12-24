@@ -6,8 +6,8 @@ Security invariants:
     checks (single-fd ZIP opens eliminate TOCTOU pathname races).
   - Enforce strict resource caps (file size, ZIP entry count, total decompressed read budget,
     JSON recursion/overflow guards) so hostile checkpoints cannot DoS or crash grading.
-  - Reject `os.urandom` noise, near-constant fills, linear ramps and untrained standard initialisations by
-    checking per-tensor weight statistics, and verify Rust ELF/Mach-O/PE binaries contain Rust markers.
+  - Reject `os.urandom` noise, near-constant fills and linear ramps by checking weight statistics (weights that look
+    like an untrained init are reported, not rejected), and verify Rust ELF/Mach-O/PE binaries contain Rust markers.
   - Behavioural weights probe uses secret per-run states recorded from real Showdown games and random-sign
     weight perturbations (see `verify_bot_loads_weights`).
 """
@@ -325,7 +325,7 @@ def _tensor_matches_init(vals: list[float], shape: list[int] | None) -> dict[str
     Only tensors with n >= INIT_CHECK_MIN_ELEMS (4096) are judged. Trained weights drift in scale, grow heavy tails
     and gain low-rank structure, so a net whose large layers actually moved fails at least one test on one layer.
     Limitation: a net trained so briefly that no large layer moved measurably is indistinguishable from an untrained
-    one and is rejected; nets with no layer of >= 4096 weights are never judged.
+    one and is flagged; nets with no layer of >= 4096 weights are never judged.
     """
     n = len(vals)
     if n < INIT_CHECK_MIN_ELEMS:
@@ -1583,6 +1583,7 @@ def _write_perturbed_weights(src: Path, dst: Path, rng: random.Random) -> bool:
 
 
 # --- Behavioural weights probe --------------------------------------------------------------------------------
+
 
 def _resolve_probe_seed(probe_seed: int | None) -> tuple[int, bool]:
     """Secret per-run seed (`secrets`), unless overridden by argument or `ESCM_NN_PROBE_SEED` for reproduction."""
