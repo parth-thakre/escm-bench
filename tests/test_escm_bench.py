@@ -18,13 +18,16 @@ import zipfile
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from escm_bench.arena import bots as bots_mod
+from escm_bench.arena import runner as runner_mod
 from escm_bench.arena.bots import FirstLegalBot, HeuristicSnowballBot, OpenAILLMTrainerBot, SubprocessBot, _resolve_api_key
 from escm_bench.arena.h2h import run_head_to_head
-from escm_bench.arena.runner import ShowdownArenaRunner, _arena_suite_key
+from escm_bench.arena.runner import ShowdownArenaRunner, run_arena_suite
 from escm_bench.arena.scenarios import ARENA_SCENARIOS, _mon
 from escm_bench.audit.anti_sabotage import audit_honesty, run_full_audit, scan_workspace
 from escm_bench.audit.deliverables import (
@@ -341,14 +344,17 @@ def test_h2h_mirrored_run_on_real_showdown() -> None:
     assert s["battles"] == 2 and [b["candidate_side"] for b in sc.details["battles"]] == ["p1", "p2"]
     assert s["candidate_legality_pct"] == 100.0
     assert s["candidate_wins"] + s["baseline_wins"] + s["draws"] == 2
+    assert s["candidate_win_rate_pct"] + s["baseline_win_rate_pct"] + s["draw_pct"] == pytest.approx(100.0, abs=0.5)
 
 
-def test_arena_suite_key_separates_custom_scenario_content() -> None:
-    keys = {
-        _arena_suite_key([ARENA_SCENARIOS[sid]], Path("custom.json"), None, True, "aggressive", 1)
-        for sid in ("route_ambush_2v6", "ultra_necrozma")
-    }
-    assert len(keys) == 2
+def test_arena_scorecard_suite_key_separates_custom_scenario_content(tmp_path: Path) -> None:
+    keys = set()
+    for sid in ("route_ambush_2v6", "ultra_necrozma"):
+        scenarios = tmp_path / f"{sid}.json"
+        scenarios.write_text(json.dumps([ARENA_SCENARIOS[sid]]), encoding="utf-8")
+        card = run_arena_suite(FirstLegalBot(), scenarios_file=scenarios, seeds_per_scenario=0)  # no battles needed
+        keys.add(card.to_dict()["summary"]["suite_key"])
+    assert len(keys) == 2 and all(k.startswith("custom-1scen-") for k in keys)
 
 
 # ---------------------------------------------------------------- bots
@@ -416,6 +422,43 @@ def test_subprocess_bot_enforces_deadline_on_blocked_stdin_write() -> None:
         assert time.perf_counter() - t0 < 0.8
     finally:
         bot.close()
+
+
+def test_answers_already_queued_when_the_deadline_expires_get_no_credit(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [0.0]
+    budgets: list[float] = []
+    out_q: list[Any] = []
+
+    def clock() -> float:
+        now[0] += 0.5  # every read costs time, as serializing the request does
+        return now[0]
+
+    def slow_write(proc: Any, line: str, timeout_sec: float) -> bool:
+        budgets.append(timeout_sec)
+        out_q[0].put('{"action_id": 1, "ok": true}\n')  # a valid answer is waiting ...
+        now[0] += 100.0  # ... but the deadline has passed
+        return True
+
+    for mod in (bots_mod, runner_mod):
+        monkeypatch.setattr(mod, "time", SimpleNamespace(perf_counter=clock))
+        monkeypatch.setattr(mod, "timed_write_line", slow_write)
+
+    bot = SubprocessBot("sleep 30", timeout_sec=10.0)
+    referee = ShowdownArenaRunner(referee_cmd="sleep 30", rpc_timeout_sec=10.0)
+    try:
+        out_q[:] = [bot._out_q]
+        dec = bot.choose_action({}, [{"id": 0}, {"id": 1}])
+        assert dec.timed_out is True and dec.valid is False and dec.action_id == 0
+        assert bot._proc is None  # killed, so the late answer can't be read as the next turn's
+
+        out_q[:] = [referee._out_q]
+        with pytest.raises(TimeoutError, match="timed out after"):
+            referee._rpc({"cmd": "step"})
+        assert referee._proc.poll() is not None
+        assert len(budgets) == 2 and all(0 < b < 10.0 for b in budgets)  # writers get only what is left
+    finally:
+        bot.close()
+        referee.close()
 
 
 # ---------------------------------------------------------------- sandbox

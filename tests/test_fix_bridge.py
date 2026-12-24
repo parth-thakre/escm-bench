@@ -11,6 +11,7 @@ import pytest
 from escm_bench.bridge.grader import (
     BRIDGE_TURN_COUNT_RANGE,
     _build_randomized_bridge_turns,
+    _is_valid_arm_cave_stub,
     _terminate_proc_group,
     grade_bridge,
 )
@@ -18,7 +19,11 @@ from escm_bench.bridge.mock_azahar import (
     BATTLE_AI_PTR,
     BATTLE_CRO_BASE,
     BATTLE_STATE_META_ADDR,
+    CODE_CAVE_OFF,
+    HOOK_RESUME_OFF,
+    HOOK_SITE_OFF,
     MAILBOX_OFF,
+    ORIG_HOOK_INSN,
     MockAzaharServer,
 )
 from helpers import REF_BRIDGE_CMD
@@ -118,6 +123,15 @@ def test_turn_count_is_randomized_within_range_and_overridable() -> None:
     base_ids = {s["id"].split("#", 1)[0] for s in specs}
     assert "mandatory_switch_all_pp_zero" in base_ids and len(base_ids) == 7
     assert len({s["id"] for s in specs}) == 11
+
+
+def test_cave_stub_check_tolerates_unaligned_length() -> None:
+    hook = 0xEA000000 | (((CODE_CAVE_OFF - (HOOK_SITE_OFF + 8)) >> 2) & 0x00FFFFFF)
+    ret = 0xEA000000 | (((HOOK_RESUME_OFF - (CODE_CAVE_OFF + 12 + 8)) >> 2) & 0x00FFFFFF)
+    stub = struct.pack("<4I", 0xE92D400F, ORIG_HOOK_INSN, 0xE8BD400F, ret)
+    for tail in (b"", b"\x00", b"\x00" * 3):
+        assert _is_valid_arm_cave_stub(stub + tail, hook) is True
+    assert _is_valid_arm_cave_stub(stub[:-1], hook) is False  # return branch cut off
 
 
 def test_terminate_proc_group_fails_when_bridge_already_exited() -> None:

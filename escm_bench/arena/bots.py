@@ -546,8 +546,13 @@ class SubprocessBot(TrainerBot):
             self._kill_proc()
             return invalid(f"stdin write timeout after {self.timeout_sec}s", timed_out=True)
 
+        # Checked before reading: Queue.get(timeout=0) would still credit an answer that is already queued.
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            self._kill_proc()
+            return invalid(f"timeout after {self.timeout_sec}s", timed_out=True)
         try:
-            line = self._out_q.get(timeout=max(0.0, deadline - time.perf_counter()))
+            line = self._out_q.get(timeout=remaining)
         except queue.Empty:
             self._kill_proc()
             return invalid(f"timeout after {self.timeout_sec}s", timed_out=True)

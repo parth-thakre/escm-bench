@@ -56,6 +56,7 @@ class ShowdownArenaRunner:
 
     def __init__(
         self,
+        *,
         referee_cmd: str | None = None,
         rpc_timeout_sec: float = 30.0,
     ) -> None:
@@ -92,11 +93,15 @@ class ShowdownArenaRunner:
     def _rpc(self, payload: dict[str, Any]) -> dict[str, Any]:
         deadline = time.perf_counter() + self.rpc_timeout_sec
         req_line = json.dumps(payload, separators=(",", ":")) + "\n"
-        if not timed_write_line(self._proc, req_line, self.rpc_timeout_sec):
+        if not timed_write_line(self._proc, req_line, deadline - time.perf_counter()):
             self.close()
             raise TimeoutError(f"Arena referee stdin write timed out after {self.rpc_timeout_sec}s")
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            self.close()
+            raise TimeoutError(f"Arena referee timed out after {self.rpc_timeout_sec}s")
         try:
-            line = self._out_q.get(timeout=max(0.0, deadline - time.perf_counter()))
+            line = self._out_q.get(timeout=remaining)
         except queue.Empty as exc:
             self.close()
             raise TimeoutError(f"Arena referee timed out after {self.rpc_timeout_sec}s") from exc

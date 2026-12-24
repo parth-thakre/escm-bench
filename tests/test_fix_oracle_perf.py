@@ -77,7 +77,10 @@ def test_perf_repeats_use_fresh_inputs_so_caching_engine_gets_no_hits(tmp_path: 
     assert s["perfect_parity"] is True, sc.details["overall"]
     assert s["perf_batch_ok"] is True, s["perf_error"]
     assert s["measured_steps_per_sec_gated"] > 0.0 and s["perf_verified_steps"] > 0
-    assert len({s["fuzz_seed"], *s["perf_fuzz_seeds"]}) == 3
+    seeds = s["perf_fuzz_seeds"]
+    assert len(seeds) == len(set(seeds)) == 2
+    assert s["fuzz_seed"] not in seeds
+    assert s["perf_fuzz_count_per_repeat"] == 2
 
     parity = [_body(c) for c in json.loads((tmp_path / "log" / "call_0.json").read_text())]
     perf = [_body(c) for c in json.loads((tmp_path / "log" / "call_1.json").read_text())]

@@ -93,7 +93,7 @@ def _is_valid_arm_cave_stub(cave: bytes, hook_insn: int) -> bool:
     if target_off is None:
         return False
     entry_idx = (target_off - CODE_CAVE_OFF) // 4
-    words = struct.unpack(f"<{len(cave) // 4}I", cave)
+    words = struct.unpack_from(f"<{len(cave) // 4}I", cave)
 
     # Collect contiguous non-zero ARM32 instruction stream starting from the hook entry point,
     # stopping at the first unconditional branch (`0xEAxxxxxx`) so dead code after a branch is ignored!

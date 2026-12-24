@@ -26,6 +26,7 @@ ORACLE_SCRIPT = PKG_ROOT / "assets" / "referee" / "showdown_oracle.cjs"
 
 def run_showdown_oracle(
     cases: list[dict[str, Any]],
+    *,
     referee_cmd: str | None = None,
 ) -> dict[str, Any]:
     payload = {"protocol": ORACLE_PROTOCOL, "cases": cases}
@@ -70,6 +71,7 @@ def build_docker_grade_argv(
     image: str,
     inner_cmd: str,
     binary_host_dir: str | Path | None = None,
+    *,
     cpus: str = "16",
     container_name: str | None = None,
 ) -> list[str]:
