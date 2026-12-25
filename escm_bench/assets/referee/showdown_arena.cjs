@@ -94,6 +94,23 @@ function estimateDamage(battle, atkSideIdx, defSideIdx, moveId, isZ = false) {
   return Math.max(1, Math.floor(base * stab * eff * 0.925));
 }
 
+function pushSwitchActions(actions, side) {
+  side.pokemon.forEach((p, i) => {
+    if (p.isActive || p.fainted || p.hp <= 0) return;
+    const hpPct = Math.round((100 * p.hp) / Math.max(1, p.maxhp));
+    actions.push({
+      id: actions.length,
+      token: `switch ${i + 1}`,
+      kind: "switch",
+      slot: i + 1,
+      species: p.species.name,
+      hp_pct: hpPct,
+      status: p.status || null,
+      label: `Switch to ${p.species.name} (${hpPct}% HP${p.status ? ", " + p.status : ""})`,
+    });
+  });
+}
+
 function buildLegalActions(battle, sideIdx) {
   const side = battle.sides[sideIdx];
   const req = side.activeRequest;
@@ -101,26 +118,11 @@ function buildLegalActions(battle, sideIdx) {
 
   const actions = [];
   if (req.forceSwitch && req.forceSwitch[0]) {
-    for (let i = 0; i < side.pokemon.length; i++) {
-      const p = side.pokemon[i];
-      if (!p.isActive && !p.fainted && p.hp > 0) {
-        actions.push({
-          id: actions.length,
-          token: `switch ${i + 1}`,
-          kind: "switch",
-          slot: i + 1,
-          species: p.species.name,
-          hp_pct: Math.round((100 * p.hp) / Math.max(1, p.maxhp)),
-          status: p.status || null,
-          label: `Switch to ${p.species.name} (${Math.round((100 * p.hp) / Math.max(1, p.maxhp))}% HP${p.status ? ", " + p.status : ""})`,
-        });
-      }
-    }
+    pushSwitchActions(actions, side);
     return actions;
   }
 
   const activeReq = req.active && req.active[0];
-  const actMon = side.active[0];
   if (activeReq && activeReq.moves) {
     for (let i = 0; i < activeReq.moves.length; i++) {
       const m = activeReq.moves[i];
@@ -172,24 +174,10 @@ function buildLegalActions(battle, sideIdx) {
       }
     }
 
-    // Only use activeReq.trapped (NEVER actMon.trapped === "hidden"), so Shadow Tag / Arena Trap / Magnet Pull
+    // Only use activeReq.trapped (NEVER the active Pokemon's trapped === "hidden"), so Shadow Tag / Arena Trap / Magnet Pull
     // are not leaked to the AI before it attempts to switch.
     if (!activeReq.trapped) {
-      for (let i = 0; i < side.pokemon.length; i++) {
-        const p = side.pokemon[i];
-        if (!p.isActive && !p.fainted && p.hp > 0) {
-          actions.push({
-            id: actions.length,
-            token: `switch ${i + 1}`,
-            kind: "switch",
-            slot: i + 1,
-            species: p.species.name,
-            hp_pct: Math.round((100 * p.hp) / Math.max(1, p.maxhp)),
-            status: p.status || null,
-            label: `Switch to ${p.species.name} (${Math.round((100 * p.hp) / Math.max(1, p.maxhp))}% HP${p.status ? ", " + p.status : ""})`,
-          });
-        }
-      }
+      pushSwitchActions(actions, side);
     }
   }
   return actions;
@@ -302,14 +290,6 @@ function publicHpPct(hp, maxhp) {
   return Math.min(99, Math.max(1, Math.ceil((100 * cur) / max)));
 }
 
-/**
- * Filter raw Showdown log to a given side's legal perspective ("p1" or "p2"):
- * - For `|split|<viewerSide>`, keep the private line (next line) and skip the public line.
- * - For `|split|<oppSide>`, skip the private exact-HP line and keep ONLY the public % line.
- * - Always drop `|debug|` and `|raw|` lines. The Custom Game format runs with debug on, and
- *   those lines carry simulator internals (event callbacks, success chances, item/ability
- *   handlers) that a real Showdown client never shows to a player.
- */
 function maskOppExactHp(line, oppSideTag) {
   const parts = line.split("|");
   if (parts.length < 4) return line;
@@ -351,6 +331,14 @@ function isHiddenFromPlayers(line) {
   return line.startsWith("|debug|") || line === "|debug" || line.startsWith("|raw|") || line === "|raw";
 }
 
+/**
+ * Filter raw Showdown log to a given side's legal perspective ("p1" or "p2"):
+ * - For `|split|<viewerSide>`, keep the private line (next line) and skip the public line.
+ * - For `|split|<oppSide>`, skip the private exact-HP line and keep ONLY the public % line.
+ * - Always drop `|debug|` and `|raw|` lines. The Custom Game format runs with debug on, and
+ *   those lines carry simulator internals (event callbacks, success chances, item/ability
+ *   handlers) that a real Showdown client never shows to a player.
+ */
 function filterLogForSide(rawLog, viewerSideTag, fogOfWar) {
   const oppSideTag = viewerSideTag === "p1" ? "p2" : "p1";
   const out = [];

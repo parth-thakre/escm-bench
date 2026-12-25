@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from escm_bench.contracts import BOT_PROTOCOL
+from escm_bench.host import sanitized_env
 
 SYSTEM_PROMPT = """You are a Pokémon Ultra Sun / Ultra Moon trainer AI inside a Nuzlocke challenge.
 Your objective is NOT to stall or protect your own HP — your objective is the NUZLOCKE SNOWBALL:
@@ -68,15 +69,12 @@ class TrainerBot(abc.ABC):
 
 class FirstLegalBot(TrainerBot):
     name = "baseline:first-legal"
-    mode = "baseline"
 
     def choose_action(self, state: dict[str, Any], legal_actions: list[dict[str, Any]]) -> BotDecision:
         return BotDecision(action_id=int(legal_actions[0]["id"]), reason="first legal action")
 
 
 class RandomBot(TrainerBot):
-    mode = "baseline"
-
     def __init__(self, seed: int = 0) -> None:
         self.name = f"baseline:random-{seed}"
         self._rng = random.Random(seed)
@@ -126,7 +124,6 @@ class HeuristicSnowballBot(TrainerBot):
     """Fast, zero-cheat rule-based Gen 7 Snowball baseline (STAB + type chart + Z-Move sniping)."""
 
     name = "baseline:heuristic-snowball"
-    mode = "baseline"
 
     # Relative score jitter applied once seeded (keeps the policy's character, varies close calls).
     SEEDED_JITTER = 0.15
@@ -171,7 +168,7 @@ class HeuristicSnowballBot(TrainerBot):
                     score = 165.0 if pl_hp <= 85 else 110.0
                 elif cat == "Status":
                     mv = act.get("move", "")
-                    if mv in ("destinybond",) and ai_hp <= 45:
+                    if mv == "destinybond" and ai_hp <= 45:
                         score = 190.0
                     elif mv in ("stealthrock", "tailwind", "swordsdance") and ai_hp >= 70:
                         score = 55.0
@@ -291,7 +288,7 @@ class OpenAILLMTrainerBot(TrainerBot):
         fallback_id = int(legal_actions[0]["id"])
         legal_ids = {int(a["id"]) for a in legal_actions}
         if len(legal_ids) <= 1:
-            return BotDecision(action_id=fallback_id, valid=True, reason="forced single legal action")
+            return BotDecision(action_id=fallback_id, reason="forced single legal action")
 
         user_payload = {
             "state": state,
@@ -372,7 +369,6 @@ class OpenAILLMTrainerBot(TrainerBot):
 
         return BotDecision(
             action_id=aid,
-            valid=True,
             latency_ms=elapsed_ms,
             prompt_tokens=ptok,
             completion_tokens=ctok,
@@ -383,14 +379,14 @@ class OpenAILLMTrainerBot(TrainerBot):
 def timed_write_line(proc: subprocess.Popen[str], line: str, timeout_sec: float) -> bool:
     """Write a line to proc.stdin within `timeout_sec`; return False if the write times out or fails."""
     assert proc.stdin is not None
+    stdin = proc.stdin
     done = threading.Event()
     err_box: list[BaseException] = []
 
     def _writer() -> None:
         try:
-            assert proc.stdin is not None
-            proc.stdin.write(line)
-            proc.stdin.flush()
+            stdin.write(line)
+            stdin.flush()
         except BaseException as exc:
             err_box.append(exc)
         finally:
@@ -405,18 +401,8 @@ def timed_write_line(proc: subprocess.Popen[str], line: str, timeout_sec: float)
 
 
 SEED_ENV_VAR = "ESCM_BENCH_SEED"
-
-
-def _sanitized_bot_env() -> dict[str, str]:
-    """Minimal allowlisted environment for candidate bot subprocesses (strips host secrets/API keys)."""
-    return {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": "/tmp",
-        "LANG": os.environ.get("LANG", "C.UTF-8"),
-        "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "PYTHONNOUSERSITE": "1",
-    }
+# Per-decision deadline, shared by H2H/arena play and the NN weights probe so a bot that passes one can't time out in the other.
+BOT_TIMEOUT_SEC = 15.0
 
 
 class SubprocessBot(TrainerBot):
@@ -433,32 +419,24 @@ class SubprocessBot(TrainerBot):
         self,
         command: str,
         name: str | None = None,
-        timeout_sec: float = 15.0,
+        timeout_sec: float = BOT_TIMEOUT_SEC,
         *,
         cwd: str | os.PathLike[str] | None = None,
-        inherit_env: bool = False,
-        extra_env: dict[str, str] | None = None,
     ) -> None:
-        self.command = command
-        self.extra_env: dict[str, str] = dict(extra_env or {})
+        self.extra_env: dict[str, str] = {}
         self.argv = shlex.split(command)
         self.name = name or (f"cmd:{self.argv[0]}" if self.argv else "cmd:empty")
         self.timeout_sec = timeout_sec
         self.cwd = str(cwd) if cwd is not None else None
-        self.inherit_env = inherit_env
-        self._proc: subprocess.Popen[str] | None = None
-        self._pgid: int | None = None
-        self._out_q: queue.Queue[str | None] = queue.Queue(maxsize=64)
-        self._spawn_error: str | None = None
         self._start_proc()
 
     def _start_proc(self) -> None:
-        self._out_q = queue.Queue(maxsize=64)
-        self._spawn_error = None
-        self._pgid = None
+        self._out_q: queue.Queue[str | None] = queue.Queue(maxsize=64)
+        self._spawn_error: str | None = None
+        self._proc: subprocess.Popen[str] | None = None
+        self._pgid: int | None = None
         if not self.argv:
             self._spawn_error = "empty bot command"
-            self._proc = None
             return
         try:
             self._proc = subprocess.Popen(
@@ -477,7 +455,6 @@ class SubprocessBot(TrainerBot):
             self._pgid = self._proc.pid
         except (OSError, ValueError) as exc:
             self._spawn_error = str(exc)
-            self._proc = None
             return
         proc = self._proc
         q = self._out_q
@@ -503,10 +480,8 @@ class SubprocessBot(TrainerBot):
 
         threading.Thread(target=_reader, daemon=True).start()
 
-    def _child_env(self) -> dict[str, str] | None:
-        if self.inherit_env:
-            return {**os.environ, **self.extra_env} if self.extra_env else None
-        return {**_sanitized_bot_env(), **self.extra_env}
+    def _child_env(self) -> dict[str, str]:
+        return {**sanitized_env(), **self.extra_env}
 
     def reseed(self, seed: int) -> None:
         """Expose the per-run seed to the bot process as `ESCM_BENCH_SEED`.
@@ -547,101 +522,56 @@ class SubprocessBot(TrainerBot):
         t0 = time.perf_counter()
         deadline = t0 + self.timeout_sec
 
-        if self._proc is None or self._proc.poll() is not None:
-            self._start_proc()
-
-        if self._proc is None:
+        def invalid(reason: str, **flags: bool) -> BotDecision:
             return BotDecision(
                 action_id=fallback_id,
                 valid=False,
-                parse_error=True,
                 latency_ms=(time.perf_counter() - t0) * 1000,
-                reason=f"bot spawn error: {self._spawn_error}",
-                fatal=True,
+                reason=reason,
+                **flags,
             )
+
+        if self._proc is None or self._proc.poll() is not None:
+            self._start_proc()
+        if self._proc is None:
+            return invalid(f"bot spawn error: {self._spawn_error}", parse_error=True, fatal=True)
 
         req_line = json.dumps({"protocol": BOT_PROTOCOL, "state": state, "legal_actions": legal_actions}, separators=(",", ":")) + "\n"
         try:
-            wrote = timed_write_line(self._proc, req_line, max(0.001, deadline - time.perf_counter()))
+            wrote = timed_write_line(self._proc, req_line, deadline - time.perf_counter())
         except OSError as exc:
             self._kill_proc()
-            return BotDecision(
-                action_id=fallback_id,
-                valid=False,
-                parse_error=True,
-                latency_ms=(time.perf_counter() - t0) * 1000,
-                reason=f"stdin write error: {exc}",
-            )
-
+            return invalid(f"stdin write error: {exc}", parse_error=True)
         if not wrote:
             self._kill_proc()
-            return BotDecision(
-                action_id=fallback_id,
-                valid=False,
-                timed_out=True,
-                latency_ms=(time.perf_counter() - t0) * 1000,
-                reason=f"stdin write timeout after {self.timeout_sec}s",
-            )
+            return invalid(f"stdin write timeout after {self.timeout_sec}s", timed_out=True)
 
+        # Checked before reading: Queue.get(timeout=0) would still credit an answer that is already queued.
         remaining = deadline - time.perf_counter()
         if remaining <= 0:
             self._kill_proc()
-            return BotDecision(
-                action_id=fallback_id,
-                valid=False,
-                timed_out=True,
-                latency_ms=(time.perf_counter() - t0) * 1000,
-                reason=f"timeout after {self.timeout_sec}s",
-            )
-
+            return invalid(f"timeout after {self.timeout_sec}s", timed_out=True)
         try:
             line = self._out_q.get(timeout=remaining)
         except queue.Empty:
             self._kill_proc()
-            return BotDecision(
-                action_id=fallback_id,
-                valid=False,
-                timed_out=True,
-                latency_ms=(time.perf_counter() - t0) * 1000,
-                reason=f"timeout after {self.timeout_sec}s",
-            )
+            return invalid(f"timeout after {self.timeout_sec}s", timed_out=True)
 
         elapsed_ms = (time.perf_counter() - t0) * 1000
         if line is None:
             self._kill_proc()
-            return BotDecision(
-                action_id=fallback_id,
-                valid=False,
-                parse_error=True,
-                latency_ms=elapsed_ms,
-                reason="bot process closed stdout",
-                fatal=True,
-            )
+            return invalid("bot process closed stdout", parse_error=True, fatal=True)
 
         try:
             resp = json.loads(line)
             if not isinstance(resp, dict):
                 raise ValueError("Response must be a JSON object")
             aid = _parse_strict_action_id(resp)
-            reason = str(resp.get("reason", ""))[:200]
         except Exception as exc:
-            return BotDecision(
-                action_id=fallback_id,
-                valid=False,
-                parse_error=True,
-                latency_ms=elapsed_ms,
-                reason=f"parse_error: {exc}",
-            )
-
+            return invalid(f"parse_error: {exc}", parse_error=True)
         if aid not in legal_ids:
-            return BotDecision(
-                action_id=fallback_id,
-                valid=False,
-                illegal_action=True,
-                latency_ms=elapsed_ms,
-                reason=f"illegal action_id={aid}",
-            )
-        return BotDecision(action_id=aid, valid=True, latency_ms=elapsed_ms, reason=reason)
+            return invalid(f"illegal action_id={aid}", illegal_action=True)
+        return BotDecision(action_id=aid, latency_ms=elapsed_ms, reason=str(resp.get("reason", ""))[:200])
 
     def close(self) -> None:
         self._kill_proc()

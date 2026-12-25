@@ -11,9 +11,8 @@ from pathlib import Path
 from typing import Any
 
 from escm_bench.contracts import BOT_PROTOCOL, ORACLE_PROTOCOL
+from escm_bench.host import PKG_ROOT, REPO_ROOT, default_uid_gid
 
-PKG_ROOT = Path(__file__).resolve().parents[1]
-REPO_ROOT = PKG_ROOT.parent
 DOCKER_DIR = PKG_ROOT / "assets" / "docker"
 
 STARTER_IGNORE = {
@@ -30,11 +29,7 @@ STARTER_SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".kdbx")
 
 def _is_secret_starter_file(name: str) -> bool:
     low = name.lower()
-    if low in STARTER_SECRET_FILE_NAMES or low.startswith(".env."):
-        return True
-    if any(low.endswith(sfx) for sfx in STARTER_SECRET_SUFFIXES):
-        return True
-    return False
+    return low in STARTER_SECRET_FILE_NAMES or low.startswith(".env.") or low.endswith(STARTER_SECRET_SUFFIXES)
 
 
 def _git_ignored_paths(src_root: Path) -> set[str]:
@@ -53,6 +48,7 @@ def _git_ignored_paths(src_root: Path) -> set[str]:
         return {p.decode("utf-8", errors="replace") for p in proc.stdout.split(b"\0") if p}
     except (OSError, subprocess.SubprocessError):
         return set()
+
 
 CONTRACTS_MD = f"""# Required Grading Contracts (`escm-bench`)
 
@@ -201,12 +197,6 @@ Build from scratch inside `/workspace`:
 }
 
 
-def _default_uid_gid() -> str:
-    if hasattr(os, "getuid") and hasattr(os, "getgid"):
-        return f"{os.getuid()}:{os.getgid()}"
-    return "1000:1000"
-
-
 def _find_node_modules_ref() -> Path | None:
     """Locate node_modules containing pokemon-showdown + transitive deps (e.g. ts-chacha20)."""
     env_nm = os.environ.get("ESCM_BENCH_NODE_MODULES")
@@ -237,9 +227,6 @@ def _copy_starter_tree(src: Path, dst: Path) -> None:
     """Copy a starter engine snapshot into `/workspace` cleanly, skipping gitignored/secret files and rewriting absolute internal symlinks to relative."""
     src_root = src.resolve()
     dst_root = dst.resolve()
-    if dst_root == src_root or dst_root.is_relative_to(src_root):
-        raise ValueError(f"Sandbox destination {dst_root} cannot be inside starter repo {src_root}")
-
     git_ignored = _git_ignored_paths(src_root)
 
     for root, dirs, files in os.walk(src_root, followlinks=False):
@@ -282,40 +269,35 @@ def _copy_starter_tree(src: Path, dst: Path) -> None:
 def build_sandbox_docker_cmd(
     workspace_dir: Path,
     *,
-    image: str = "escm-bench-sandbox:latest",
-    node_modules_ref_dir: Path | None = None,
-    allow_network: bool = False,
-    memory: str = "8g",
-    cpus: str = "8",
-    pids_limit: int = 512,
-    container_name: str | None = None,
-    user: str | None = None,
-    interactive_tty: bool = False,
+    container_name: str,
+    node_modules_ref_dir: Path | None,
+    allow_network: bool,
+    memory: str,
+    cpus: str,
 ) -> list[str]:
     """Return a locked-down `docker run` command for an isolated local-only candidate sandbox."""
     argv = [
         "docker",
         "run",
         "--rm",
-        "-it" if interactive_tty else "-i",
+        "-i",
         f"--network={'bridge' if allow_network else 'none'}",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
         f"--memory={memory}",
         f"--cpus={cpus}",
-        f"--pids-limit={pids_limit}",
+        "--pids-limit=512",
         "--user",
-        user or _default_uid_gid(),
+        default_uid_gid(),
+        "--name",
+        container_name,
+        "-v",
+        f"{workspace_dir.resolve()}:/workspace:rw",
     ]
-    if container_name:
-        argv.extend(["--name", container_name])
-    argv.extend(["-v", f"{workspace_dir.resolve()}:/workspace:rw"])
-    if node_modules_ref_dir is not None and node_modules_ref_dir.exists():
+    if node_modules_ref_dir is not None:
         argv.extend(["-v", f"{node_modules_ref_dir.resolve()}:/opt/ref/node_modules:ro"])
-        sd_dir = node_modules_ref_dir / "pokemon-showdown"
-        if sd_dir.exists():
-            argv.extend(["-v", f"{sd_dir.resolve()}:/opt/ref/pokemon-showdown:ro"])
-    argv.append(image)
+        argv.extend(["-v", f"{(node_modules_ref_dir / 'pokemon-showdown').resolve()}:/opt/ref/pokemon-showdown:ro"])
+    argv.append("escm-bench-sandbox:latest")
     return argv
 
 
@@ -396,11 +378,14 @@ def init_sandbox(
             target.unlink()
         target.write_text(content, encoding="utf-8")
 
-    subprocess.run(["git", "init", "-q"], cwd=str(ws), check=True)
-    subprocess.run(["git", "config", "user.name", "escm-bench-sandbox"], cwd=str(ws), check=True)
-    subprocess.run(["git", "config", "user.email", "sandbox@local.invalid"], cwd=str(ws), check=True)
-    subprocess.run(["git", "add", "."], cwd=str(ws), check=True)
-    subprocess.run(["git", "commit", "-q", "-m", f"Init isolated local sandbox ({track})"], cwd=str(ws), check=True)
+    for git_args in (
+        ["init", "-q"],
+        ["config", "user.name", "escm-bench-sandbox"],
+        ["config", "user.email", "sandbox@local.invalid"],
+        ["add", "."],
+        ["commit", "-q", "-m", f"Init isolated local sandbox ({track})"],
+    ):
+        subprocess.run(["git", *git_args], cwd=ws, check=True)
 
     nm_ref = _find_node_modules_ref() if mount_showdown_ref else None
     docker_cmd = build_sandbox_docker_cmd(
@@ -419,7 +404,7 @@ def init_sandbox(
         "workspace": str(ws.resolve()),
         "starter_repo_copied": str(starter_repo.resolve()) if starter_repo is not None else None,
         "network_isolated": not allow_network,
-        "showdown_ref_mounted_ro": bool(nm_ref and (nm_ref / "pokemon-showdown").exists()),
+        "showdown_ref_mounted_ro": nm_ref is not None,
         "docker_build_sandbox": f"docker build -f {DOCKER_DIR / 'Dockerfile.sandbox'} -t escm-bench-sandbox:latest {DOCKER_DIR}",
         "docker_build_grade": f"docker build -f {DOCKER_DIR / 'Dockerfile.grade'} -t escm-bench-grade:latest {DOCKER_DIR}",
         "docker_run_cmd": docker_cmd,

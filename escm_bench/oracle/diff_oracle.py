@@ -14,53 +14,29 @@ import signal
 import subprocess
 import threading
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from escm_bench.contracts import ORACLE_PROTOCOL, ORACLE_TIERS, Scorecard
+from escm_bench.host import PKG_ROOT, default_uid_gid, new_run_id, node_env, safe_label, sanitized_env
 from escm_bench.oracle.mechanics_cases import get_mechanics_cases
 
-PKG_ROOT = Path(__file__).resolve().parents[1]
-REPO_ROOT = PKG_ROOT.parent
 ORACLE_SCRIPT = PKG_ROOT / "assets" / "referee" / "showdown_oracle.cjs"
-PINNED_GRADE_IMAGE_PREFIX = "escm-bench-grade"
-
-
-def _node_env() -> dict[str, str]:
-    env = dict(os.environ)
-    candidates: list[str] = []
-    if env.get("ESCM_BENCH_NODE_MODULES"):
-        candidates.append(env["ESCM_BENCH_NODE_MODULES"])
-    for p in (Path.cwd() / "node_modules", REPO_ROOT / "node_modules"):
-        if p.exists():
-            candidates.append(str(p))
-    if env.get("NODE_PATH"):
-        candidates.append(env["NODE_PATH"])
-    if candidates:
-        env["NODE_PATH"] = os.pathsep.join(dict.fromkeys(candidates))
-    return env
-
-
-def _default_uid_gid() -> str:
-    if hasattr(os, "getuid") and hasattr(os, "getgid"):
-        return f"{os.getuid()}:{os.getgid()}"
-    return "1000:1000"
 
 
 def run_showdown_oracle(
     cases: list[dict[str, Any]],
-    node_bin: str = "node",
+    *,
     referee_cmd: str | None = None,
 ) -> dict[str, Any]:
     payload = {"protocol": ORACLE_PROTOCOL, "cases": cases}
-    argv = shlex.split(referee_cmd) if referee_cmd else [node_bin, str(ORACLE_SCRIPT)]
+    argv = shlex.split(referee_cmd) if referee_cmd else ["node", str(ORACLE_SCRIPT)]
     proc = subprocess.run(
         argv,
         input=json.dumps(payload),
         text=True,
         capture_output=True,
-        env=_node_env(),
+        env=node_env(),
         check=True,
         timeout=300,
     )
@@ -71,15 +47,14 @@ def generate_hidden_fuzz_corpus(
     count: int = 25,
     seed: int | None = None,
     max_steps: int = 16,
-    node_bin: str = "node",
 ) -> dict[str, Any]:
     """Generate fresh, unseen seeded Gen 7-legal random battles + untouched Showdown golden traces."""
     actual_seed = seed if seed is not None else (secrets.randbelow(2**31 - 1) + 1)
     proc = subprocess.run(
-        [node_bin, str(ORACLE_SCRIPT), "--fuzz", str(count), "--seed", str(actual_seed), "--steps", str(max_steps)],
+        ["node", str(ORACLE_SCRIPT), "--fuzz", str(count), "--seed", str(actual_seed), "--steps", str(max_steps)],
         text=True,
         capture_output=True,
-        env=_node_env(),
+        env=node_env(),
         check=True,
         timeout=300,
     )
@@ -89,17 +64,15 @@ def generate_hidden_fuzz_corpus(
 
 
 _SAFE_IMAGE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._/-]*(?::[A-Za-z0-9._-]+|@sha256:[0-9a-f]{64})?\Z")
-_PINNED_DIGEST_RE = re.compile(r"\Aescm-bench-grade@sha256:[0-9a-f]{64}\Z")
+PINNED_GRADE_IMAGE_RE = re.compile(r"\Aescm-bench-grade(?::latest|@sha256:[0-9a-f]{64})\Z")
 
 
 def build_docker_grade_argv(
     image: str,
     inner_cmd: str,
     binary_host_dir: str | Path | None = None,
-    memory: str = "4g",
+    *,
     cpus: str = "16",
-    pids_limit: int = 256,
-    user: str | None = None,
     container_name: str | None = None,
 ) -> list[str]:
     """Build a locked-down `docker run` command with NO network, NO Node in image, and read-only rootfs."""
@@ -116,11 +89,11 @@ def build_docker_grade_argv(
         "/tmp:rw,noexec,nosuid,size=128m",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
-        f"--memory={memory}",
+        "--memory=4g",
         f"--cpus={cpus}",
-        f"--pids-limit={pids_limit}",
+        "--pids-limit=256",
         "--user",
-        user or _default_uid_gid(),
+        default_uid_gid(),
     ]
     if container_name:
         argv.extend(["--name", container_name])
@@ -136,7 +109,7 @@ def _is_pinned_isolated_spec(engine_spec: str) -> bool:
     if not engine_spec.startswith("docker:"):
         return False
     image = engine_spec[len("docker:") :].split("::", 1)[0]
-    return image == f"{PINNED_GRADE_IMAGE_PREFIX}:latest" or bool(_PINNED_DIGEST_RE.fullmatch(image))
+    return bool(PINNED_GRADE_IMAGE_RE.fullmatch(image))
 
 
 def _resolve_engine_argv(
@@ -171,8 +144,6 @@ _MAX_ORACLE_STDERR_BYTES = 64 * 1024  # 64 KiB cap
 
 
 def _read_bounded_stream(pipe: Any, cap: int, out_buf: bytearray, overflow_flag: list[bool]) -> None:
-    if pipe is None:
-        return
     try:
         while True:
             chunk = pipe.read(65536)
@@ -213,18 +184,6 @@ def run_candidate_engine(
         return None, str(exc), max(1e-6, time.perf_counter() - t0)
 
     payload_bytes = json.dumps({"protocol": ORACLE_PROTOCOL, "cases": cases}).encode("utf-8")
-    sanitized_env = (
-        None
-        if engine_spec.startswith("docker:")
-        else {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "HOME": "/tmp",
-            "LANG": os.environ.get("LANG", "C.UTF-8"),
-            "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "PYTHONNOUSERSITE": "1",
-        }
-    )
     proc: subprocess.Popen[bytes] | None = None
     pgid: int | None = None
     stdout_buf = bytearray()
@@ -237,7 +196,7 @@ def run_candidate_engine(
         proc = subprocess.Popen(
             argv,
             cwd=str(cwd) if (cwd is not None and not engine_spec.startswith("docker:")) else None,
-            env=sanitized_env,
+            env=None if engine_spec.startswith("docker:") else sanitized_env(),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -353,8 +312,8 @@ def compare_traces(
             "cases_total": total,
             "cases_exact_passed": 0,
             "exact_pass_pct": 0.0,
-            "tier_pass": {t: 0 for t in required_tiers},
-            "tier_fail": {t: total for t in required_tiers},
+            "tier_pass": dict.fromkeys(required_tiers, 0),
+            "tier_fail": dict.fromkeys(required_tiers, total),
             "failed_cases": [{"id": "<engine>", "passed": False, "error": candidate_error or "no response"}],
         }
 
@@ -369,41 +328,36 @@ def compare_traces(
             if isinstance(t, dict) and isinstance(t.get("id"), str):
                 cand_by_id[t["id"]] = t
 
-    tier_pass = {t: 0 for t in required_tiers}
-    tier_fail = {t: 0 for t in required_tiers}
-    case_results: list[dict[str, Any]] = []
+    tier_pass = dict.fromkeys(required_tiers, 0)
+    tier_fail = dict.fromkeys(required_tiers, 0)
+    failed_cases: list[dict[str, Any]] = []
     exact_pass_count = 0
+
+    def fail_case(cid: str, error: str) -> None:
+        for t in required_tiers:
+            tier_fail[t] += 1
+        failed_cases.append({"id": cid, "passed": False, "error": error})
 
     for g in golden_traces:
         cid = g["id"]
-        if g.get("error") or not g.get("steps"):
-            for t in required_tiers:
-                tier_fail[t] += 1
-            case_results.append({"id": cid, "passed": False, "error": f"reference error: {g.get('error', 'empty steps')}"})
+        g_steps = g.get("steps")
+        if g.get("error") or not g_steps:
+            fail_case(cid, f"reference error: {g.get('error', 'empty steps')}")
             continue
-
         c = cand_by_id.get(cid)
         if c is None:
-            for t in required_tiers:
-                tier_fail[t] += 1
-            case_results.append({"id": cid, "passed": False, "error": "missing trace"})
+            fail_case(cid, "missing trace")
             continue
         if c.get("error"):
-            for t in required_tiers:
-                tier_fail[t] += 1
-            case_results.append({"id": cid, "passed": False, "error": str(c["error"])})
+            fail_case(cid, str(c["error"]))
             continue
-
-        g_steps = g.get("steps") or []
         c_steps = c.get("steps")
         if not isinstance(c_steps, list) or any(not isinstance(s, dict) for s in c_steps):
-            for t in required_tiers:
-                tier_fail[t] += 1
-            case_results.append({"id": cid, "passed": False, "error": "malformed candidate steps"})
+            fail_case(cid, "malformed candidate steps")
             continue
 
         diffs: dict[str, Any] = {}
-        case_ok = len(skipped_tiers) == 0
+        case_ok = not skipped_tiers
 
         if len(g_steps) != len(c_steps):
             case_ok = False
@@ -429,7 +383,8 @@ def compare_traces(
 
         if case_ok:
             exact_pass_count += 1
-        case_results.append({"id": cid, "passed": case_ok, "diffs": diffs if not case_ok else {}})
+        else:
+            failed_cases.append({"id": cid, "passed": False, "diffs": diffs})
 
     return {
         "engine": str(cand_response.get("engine", "unknown")),
@@ -440,7 +395,7 @@ def compare_traces(
         "exact_pass_pct": round(100.0 * exact_pass_count / max(1, total), 2),
         "tier_pass": tier_pass,
         "tier_fail": tier_fail,
-        "failed_cases": [r for r in case_results if not r["passed"]][:25],
+        "failed_cases": failed_cases[:25],
     }
 
 
@@ -471,36 +426,30 @@ def build_fresh_perf_batch(
     repeats: int,
     fuzz_count: int,
     *,
-    base_seed: int | None = None,
-    exclude_seeds: set[int] | None = None,
-    referee_cmd: str | None = None,
+    base_seed: int | None,
+    exclude_seeds: set[int],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[int]]:
     """Build the perf batch: one freshly seeded fuzz corpus per repeat, with golden traces for each.
 
     Every repeat gets its own seed, so no two repeats (and no repeat and the parity pass) send the engine
     identical battles; an engine that caches results by input cannot inflate throughput. Case IDs are
-    suffixed `__rep<k>` to stay unique across repeats. With `referee_cmd`, golden traces come from that
-    referee rather than the bundled Showdown that generated the battles.
+    suffixed `__rep<k>` to stay unique across repeats. Golden traces always come from the bundled Showdown, like
+    the parity fuzz pass, even when the suite uses a custom referee: otherwise an engine that passes fuzz parity
+    could lose its throughput to an oracle disagreement.
     """
-    seeds = _fresh_perf_seeds(repeats, base_seed, exclude_seeds or set())
+    seeds = _fresh_perf_seeds(repeats, base_seed, exclude_seeds)
     multi_cases: list[dict[str, Any]] = []
     multi_golden: list[dict[str, Any]] = []
     for rep, seed in enumerate(seeds):
         bundle = generate_hidden_fuzz_corpus(count=fuzz_count, seed=seed)
         rep_cases = bundle["cases"]
         rep_traces = bundle.get("traces") or []
-        if referee_cmd is not None:
-            rep_traces = run_showdown_oracle(rep_cases, referee_cmd=referee_cmd).get("traces") or []
         _validate_reference_traces(rep_cases, rep_traces)
         traces_by_id = {t["id"]: t for t in rep_traces}
         for c in rep_cases:
             rep_id = f"{c['id']}__rep{rep}"
-            c_copy = dict(c)
-            c_copy["id"] = rep_id
-            g_copy = dict(traces_by_id[c["id"]])
-            g_copy["id"] = rep_id
-            multi_cases.append(c_copy)
-            multi_golden.append(g_copy)
+            multi_cases.append({**c, "id": rep_id})
+            multi_golden.append({**traces_by_id[c["id"]], "id": rep_id})
     return multi_cases, multi_golden, seeds
 
 
@@ -647,9 +596,6 @@ def grade_engine(
                 perf_fuzz_count,
                 base_seed=fuzz_seed,
                 exclude_seeds={actual_fuzz_seed} if actual_fuzz_seed is not None else set(),
-                # Same oracle as the parity fuzz pass (bundled fuzz traces), even with a custom referee, so an
-                # engine that passes fuzz parity can't lose throughput to an oracle disagreement.
-                referee_cmd=None,
             )
         else:
             # Custom / external-golden suites run with --fuzz 0 time only the suite's own cases (repeated), so
@@ -711,7 +657,6 @@ def grade_engine(
     perf_tag = f"r{repeats}" if repeats <= 1 else (f"r{repeats}fresh" if effective_fuzz > 0 else f"r{repeats}repeat")
     suite_key = f"{base_suite} | {iso_tag} | {cpu_tag} | {perf_tag}"
 
-    elapsed_s = round(time.perf_counter() - t0, 3)
     summary = {
         "suite_key": suite_key,
         "isolated": isolated,
@@ -736,15 +681,11 @@ def grade_engine(
         "verified_steps_per_pass": verified_steps_per_pass,
         "measured_steps_per_sec_raw": measured_sps,
         "measured_steps_per_sec_gated": gated_sps,
-        "elapsed_sec": elapsed_s,
+        "elapsed_sec": round(time.perf_counter() - t0, 3),
     }
 
-    safe_model = model_name.replace("/", "_").replace(":", "_").replace(" ", "_")
-    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    nonce = secrets.token_hex(3)
-    rid = run_id or f"{track}_{safe_model}_{iso_tag}_{ts}_{nonce}"
     return Scorecard(
-        run_id=rid,
+        run_id=run_id or new_run_id(f"{track}_{safe_label(model_name)}_{iso_tag}"),
         track=track,
         model=model_name,
         mode=mode,

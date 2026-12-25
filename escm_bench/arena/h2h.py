@@ -7,9 +7,7 @@ import json
 import secrets
 import shlex
 import statistics
-import time
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +21,7 @@ from escm_bench.arena.runner import (
 )
 from escm_bench.arena.scenarios import ARENA_SCENARIOS, get_scenarios
 from escm_bench.contracts import Scorecard
+from escm_bench.host import new_run_id, safe_label
 
 
 @dataclass
@@ -46,11 +45,6 @@ class H2HBattleResult:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
-
-
-def new_secret_base_seed() -> int:
-    """Fresh unpredictable per-run H2H base seed (32 bits, from `secrets`)."""
-    return secrets.randbits(32)
 
 
 def derive_battle_seed(base_seed: int, scenario_index: int, seed_index: int) -> list[int]:
@@ -105,10 +99,6 @@ def _run_one_h2h_battle_inner(
     max_turns: int,
     progress: dict[str, bool],
 ) -> H2HBattleResult:
-    bots = {
-        "p1": candidate_bot if candidate_side == "p1" else baseline_bot,
-        "p2": baseline_bot if candidate_side == "p1" else candidate_bot,
-    }
     resp = runner._rpc(
         {
             "cmd": "init",
@@ -144,18 +134,17 @@ def _run_one_h2h_battle_inner(
                 if dec.fatal:
                     # A candidate that can't start or dies must not be played by the first-legal fallback.
                     raise CandidateBotError(dec.reason)
-            else:
-                dec = bots[side_tag].choose_action(state, legal)
-                if dec.fatal:
-                    if dec.reason.startswith("bot spawn error"):
-                        raise BaselineUnavailableError(f"baseline bot failed: {dec.reason}")  # operator error: excluded
-                    raise RuntimeError(f"baseline bot failed: {dec.reason}")  # died mid-game: see charge_failure_to_candidate
-            if side_tag == candidate_side:
                 cand_decisions += 1
                 if dec.valid:
                     cand_valid += 1
                 if dec.latency_ms > 0:
                     cand_latencies.append(dec.latency_ms)
+            else:
+                dec = baseline_bot.choose_action(state, legal)
+                if dec.fatal:
+                    if dec.reason.startswith("bot spawn error"):
+                        raise BaselineUnavailableError(f"baseline bot failed: {dec.reason}")  # operator error: excluded
+                    raise RuntimeError(f"baseline bot failed: {dec.reason}")  # died mid-game: see charge_failure_to_candidate
             actions_payload[side_tag] = dec.action_id
         resp = runner._rpc({"cmd": "step", "actions": actions_payload})
 
@@ -168,27 +157,17 @@ def _run_one_h2h_battle_inner(
     else:
         winner = "baseline"
 
-    if candidate_side == "p1":
-        cand_sb = float(m["p1_snowball_reward"])
-        base_sb = float(m["p2_snowball_reward"])
-        cand_kos = int(m["p1_kos_inflicted"])
-        base_kos = int(m["p2_kos_inflicted"])
-    else:
-        cand_sb = float(m["p2_snowball_reward"])
-        base_sb = float(m["p1_snowball_reward"])
-        cand_kos = int(m["p2_kos_inflicted"])
-        base_kos = int(m["p1_kos_inflicted"])
-
+    baseline_side = "p2" if candidate_side == "p1" else "p1"
     return H2HBattleResult(
         scenario_id=scenario["id"],
         seed=seed,
         candidate_side=candidate_side,
         turns=int(m["turn"]),
         winner=winner,
-        candidate_snowball=cand_sb,
-        baseline_snowball=base_sb,
-        candidate_kos_inflicted=cand_kos,
-        baseline_kos_inflicted=base_kos,
+        candidate_snowball=float(m[f"{candidate_side}_snowball_reward"]),
+        baseline_snowball=float(m[f"{baseline_side}_snowball_reward"]),
+        candidate_kos_inflicted=int(m[f"{candidate_side}_kos_inflicted"]),
+        baseline_kos_inflicted=int(m[f"{baseline_side}_kos_inflicted"]),
         candidate_decisions=cand_decisions,
         candidate_valid_decisions=cand_valid,
         candidate_latencies_ms=cand_latencies,
@@ -257,7 +236,7 @@ def run_head_to_head(
     candidate could have killed it), is recorded with `error_source="candidate"` and scored as a baseline win.
     """
     seed_is_secret = base_seed is None
-    run_seed = new_secret_base_seed() if base_seed is None else int(base_seed)
+    run_seed = secrets.randbits(32) if base_seed is None else int(base_seed)
     resolved_baseline_cmd = _baseline_cmd_of(baseline_bot, baseline_cmd)
     scenarios = get_scenarios(scenario_names, scenarios_file=scenarios_file)
     battles: list[H2HBattleResult] = []
@@ -365,13 +344,8 @@ def run_head_to_head(
         "candidate_latency_p95_ms": _percentile(all_lat, 95),
     }
 
-    safe_model = candidate_bot.name.replace("/", "_").replace(":", "_").replace(" ", "_")
-    safe_base = baseline_bot.name.replace("/", "_").replace(":", "_").replace(" ", "_")
-    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    nonce = hashlib.sha256(f"{time.time_ns()}-{safe_model}-{safe_base}".encode("utf-8")).hexdigest()[:6]
-    rid = run_id or f"{track}_{safe_model}_vs_{safe_base}_{ts}_{nonce}"
     return Scorecard(
-        run_id=rid,
+        run_id=run_id or new_run_id(f"{track}_{safe_label(candidate_bot.name)}_vs_{safe_label(baseline_bot.name)}"),
         track=track,
         model=candidate_bot.name,
         mode=f"h2h-vs-{baseline_bot.name}",

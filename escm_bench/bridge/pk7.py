@@ -38,8 +38,6 @@ BLOCK_POSITION: tuple[tuple[int, int, int, int], ...] = (
     (2, 3, 0, 1), (3, 2, 0, 1), (1, 2, 3, 0), (1, 3, 2, 0),
     (2, 1, 3, 0), (3, 1, 2, 0), (2, 3, 1, 0), (3, 2, 1, 0),
 )
-# Backward-compatible alias
-BLOCK_ORDER = BLOCK_POSITION
 
 
 def _lcg_xor(data: bytearray, seed: int) -> bytearray:

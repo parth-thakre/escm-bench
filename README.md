@@ -58,7 +58,7 @@ Building on lessons from the 2-pillar from-scratch runs above, the open-source `
 npm ci
 uv venv .venv && uv pip install -e ".[dev]"
 
-# Run the full test suite (149 tests covering oracle, H2H, bridge, NN gate, anti-sabotage)
+# Run the full test suite (oracle, H2H, bridge, NN gate, anti-sabotage)
 .venv/bin/pytest -v
 
 # 1. Build isolated local-only Docker images (build sandbox + no-Node grading container)
