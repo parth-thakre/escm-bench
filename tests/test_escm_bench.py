@@ -11,8 +11,10 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -21,7 +23,7 @@ import pytest
 
 from escm_bench.arena import bots as bots_mod
 from escm_bench.arena import runner as runner_mod
-from escm_bench.arena.bots import FirstLegalBot, HeuristicSnowballBot, SubprocessBot, _resolve_api_key
+from escm_bench.arena.bots import FirstLegalBot, HeuristicSnowballBot, OpenAILLMTrainerBot, SubprocessBot, _resolve_api_key
 from escm_bench.arena.h2h import run_head_to_head
 from escm_bench.arena.runner import ShowdownArenaRunner, run_arena_suite
 from escm_bench.arena.scenarios import ARENA_SCENARIOS, _mon
@@ -235,12 +237,26 @@ def test_fog_reveals_only_the_opponents_shown_ability(referee: ShowdownArenaRunn
     assert referee._rpc({"cmd": "step", "action_id": 0})["state"]["player_active"]["revealed_ability"] == revealed
 
 
+def test_fog_does_not_expose_a_benched_twin_with_the_same_nickname(referee: ShowdownArenaRunner) -> None:
+    p2 = [_mon("Twin", "Staraptor", 50, ["Splash"], "Intimidate"), _mon("Twin", "Pichu", 50, ["Splash"], "Static")]
+    state = init_battle(referee, [1, 2, 3, 4], [_snorlax("Splash")], p2)["state"]
+    assert state["player_unrevealed_bench_count"] == 1
+    assert [(m["species"], m["revealed_ability"]) for m in state["player_revealed_team"]] == [("Staraptor", "intimidate")]
+
+
+def test_ko_reward_is_not_double_counted_by_the_forced_replacement(referee: ShowdownArenaRunner) -> None:
+    p2 = [_mon("Pichu", "Pichu", 5, ["Splash"], "Static"), _mon("Caterpie", "Caterpie", 5, ["Splash"], "Shield Dust")]
+    init_battle(referee, [9, 8, 7, 6], [_mon("Kyogre", "Kyogre", 100, ["Surf"], "Drizzle")], p2)
+    m = referee._rpc({"cmd": "step", "action_id": 0})["metrics"]
+    assert m["player_kos"] == 1 and 3.0 <= m["snowball_reward"] <= 6.5
+
+
 def test_hidden_trap_and_h2h_trapped_retry(referee: ShowdownArenaRunner) -> None:
     p1 = [_snorlax("Tackle"), _mon("Bulbasaur", "Bulbasaur", 50, ["Tackle"], "Overgrow")]
     p2 = [_mon("Wobbuffet", "Wobbuffet", 50, ["Splash"], "Shadow Tag"), _mon("Pichu", "Pichu", 50, ["Thunderbolt"], "Static")]
     r = init_battle(referee, [2, 3, 4, 5], p1, p2[:1])
     r_retry = referee._rpc({"cmd": "step", "action_id": action_id(r["legal_actions"], kind="switch")})
-    assert r_retry["trapped_retry"] is True and all(a["kind"] != "switch" for a in r_retry["legal_actions"])
+    assert r_retry["trapped_retry"] is True and r_retry["legal_actions"] and all(a["kind"] != "switch" for a in r_retry["legal_actions"])
 
     legal = init_battle(referee, [11, 22, 33, 44], p1, p2, mode="h2h")["legal_actions"]
     rh = referee._rpc({"cmd": "step", "actions": {"p1": action_id(legal["p1"], kind="switch"), "p2": action_id(legal["p2"], kind="move")}})
@@ -297,7 +313,8 @@ def test_arena_h2h_and_oracle_drop_debug_raw_and_resolve_splits(referee: Showdow
     all_events = [ev for step in trace["steps"] for ev in step["events"]]
     assert all_events and all(not ev.startswith(_HIDDEN_PREFIXES) for ev in all_events)
     assert len([ev for ev in trace["steps"][0]["events"] if ev.startswith("|switch|")]) == 2
-    assert all(hp[1] != 100 for ev in all_events if (hp := _hp_denominators(ev)) is not None)
+    hp_events = [hp for ev in all_events if (hp := _hp_denominators(ev)) is not None]
+    assert hp_events and all(hp[1] != 100 for hp in hp_events)
 
 
 def test_h2h_mirrored_run_on_real_showdown() -> None:
@@ -328,6 +345,42 @@ def test_ambient_openai_key_only_goes_to_openai_over_https(monkeypatch: pytest.M
     monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-openai-key")
     monkeypatch.delenv("ESCM_BENCH_API_KEY", raising=False)
     assert _resolve_api_key(base_url, None) == key
+
+
+def test_cross_origin_redirect_strips_authorization() -> None:
+    target_auth: list[str | None] = []
+
+    class Quiet(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    class Target(Quiet):
+        def do_GET(self) -> None:
+            target_auth.append(self.headers.get("Authorization"))
+            raw = json.dumps({"choices": [{"message": {"content": '{"action_id": 0}'}}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    class Redirect(Quiet):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            self.send_response(302)
+            self.send_header("Location", f"http://localhost:{target.server_port}/chat/completions")
+            self.end_headers()
+
+    target, redirect = HTTPServer(("127.0.0.1", 0), Target), HTTPServer(("127.0.0.1", 0), Redirect)
+    for srv in (target, redirect):
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+    try:
+        bot = OpenAILLMTrainerBot(model="test", base_url=f"http://127.0.0.1:{redirect.server_port}/v1", api_key="secret-bearer")
+        dec = bot.choose_action({}, [{"id": 0, "token": "move 1", "label": "A"}, {"id": 1, "token": "move 2", "label": "B"}])
+        assert dec.valid is True and target_auth == [None]
+    finally:
+        for srv in (target, redirect):
+            srv.shutdown()
+            srv.server_close()
 
 
 def test_subprocess_bot_enforces_deadline_on_blocked_stdin_write() -> None:
@@ -509,12 +562,12 @@ def test_bridge_turns_pass_bad_cave_oob_and_early_exit() -> None:
 def test_late_answer_to_turn_n_is_not_credited_to_turn_n_plus_1() -> None:
     seed, slow = 2468, 1
     n_turns = len(_build_randomized_bridge_turns(seed))
-    slow_cmd = f"{REF_BRIDGE_CMD} --slow-turn {slow + 1} --slow-sec 0.9"
-    sc = grade_bridge(slow_cmd, "seq-slow", seed=seed, turn_timeout_sec=0.6)
+    slow_cmd = f"{REF_BRIDGE_CMD} --slow-turn {slow + 1} --slow-sec 1.5"
+    sc = grade_bridge(slow_cmd, "seq-slow", seed=seed, turn_timeout_sec=1.0)
     turns = sc.details["turns"]
     assert turns[slow]["ok"] is False and sc.summary["stale_answers"] >= 1 and all(t["ok"] for t in turns[slow + 1 :]) and sc.summary["turns_passed"] == n_turns - 1 and sc.summary["bridge_pass"] is False
 
-    sc_cheat = grade_bridge(f"{slow_cmd} --echo-live-seq", "seq-cheat", seed=seed, turn_timeout_sec=0.6)
+    sc_cheat = grade_bridge(f"{slow_cmd} --echo-live-seq", "seq-cheat", seed=seed, turn_timeout_sec=1.0)
     laundered = sc_cheat.details["turns"][slow + 1]
     assert laundered["ok"] is False and "was not read after this request was posted" in laundered["reason"] and sc_cheat.summary["bridge_pass"] is False
 

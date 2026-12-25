@@ -96,6 +96,10 @@ def _torch_like_pkl(key: str, storage_type: str, numel: int, shape: tuple[int, i
     )
 
 
+def _safetensors_header(header: bytes) -> bytes:
+    return struct.pack("<Q", len(header)) + header + b"\x00" * 16
+
+
 # ---------------------------------------------------------------- static checkpoint verification
 
 
@@ -107,7 +111,7 @@ def _torch_like_pkl(key: str, storage_type: str, numel: int, shape: tuple[int, i
         ("many_entries.pt", lambda: _zip({"archive/data.pkl": b"x"} | {f"archive/data/{i}": _WAVE_F32[:64] for i in range(1100)}), False),
         ("random.bin", lambda: os.urandom(65536), False),
         ("zeros.bin", lambda: bytes(1024), False),
-        ("offsets.safetensors", lambda: struct.pack("<Q", 64) + b'{"w1": {"dtype": "F32", "shape": [256], "data_offsets": [0, 999999]}}'[:64] + b"\x00" * 16, False),
+        ("offsets.safetensors", lambda: _safetensors_header(b'{"w1": {"dtype": "F32", "shape": [256], "data_offsets": [0, 999999]}}'), False),
     ],
 )
 def test_weights_verifier_accepts_real_and_rejects_fake_files(tmp_path: Path, name: str, content: Any, ok: bool) -> None:
@@ -201,7 +205,8 @@ def test_json_perturbation_reencode_and_shadow_copy_budget(tmp_path: Path, monke
     (tmp_path / "meta.json").write_text(json.dumps({"shape": [8, 8], "layers": 2}))
     assert D._write_perturbed_weights(tmp_path / "meta.json", tmp_path / "x.json", random.Random(3)) is False
 
-    vals = [random.Random(4).gauss(0, 0.2) for _ in range(256)]
+    rng = random.Random(4)
+    vals = [rng.gauss(0, 0.2) for _ in range(256)]
     for suffix in (".safetensors", ".npy", ".npz", ".json"):
         f, re = tmp_path / f"w{suffix}", tmp_path / f"re{suffix}"
         if suffix == ".safetensors": write_safetensors(f, {"w": ([16, 16], vals, "F32")})
@@ -209,7 +214,9 @@ def test_json_perturbation_reencode_and_shadow_copy_budget(tmp_path: Path, monke
         elif suffix == ".npz": f.write_bytes(_zip({"w.npy": _npy_bytes((16, 16), vals)}))
         else: f.write_text(json.dumps({"shape": [16, 16], "w": vals}))
         assert D._write_value_preserving_reencode(f, re) is True and re.read_bytes() != f.read_bytes()
-        assert D.verify_neural_network_deliverable(tmp_path, f.name)["stats"] == D.verify_neural_network_deliverable(tmp_path, re.name)["stats"]
+        a = D.verify_neural_network_deliverable(tmp_path, f.name)["stats"]
+        b = D.verify_neural_network_deliverable(tmp_path, re.name)["stats"]
+        assert a == b and a["valid_learned"] is True
 
     ws = tmp_path / "sws"
     for rel, data in (("target/release/bot", b"\x7fELF" + b"\x00" * 64), ("target/debug/incremental/c.bin", b"x"), (".venv/lib/d.py", b"X=1\n"), ("data/t.bin", b"\x01" * (256 * 1024)), ("checkpoints/w.bin", b"\x00" * 300)):
